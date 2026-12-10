@@ -275,27 +275,36 @@ def _run_loop(seconds: float, stop_when=None) -> None:
     """Pump GLib mainloop for up to `seconds`, returning early if `stop_when()` is True."""
     loop = GLib.MainLoop()
     done = False
+    tid: int | None = None
+    pid: int | None = None
 
     def on_timeout():
-        nonlocal done
+        nonlocal done, tid
         done = True
+        tid = None
         if loop.is_running():
             loop.quit()
         return False
 
     def on_poll():
+        nonlocal pid
         if stop_when is not None and stop_when():
+            pid = None
             if loop.is_running():
                 loop.quit()
             return False
-        return not done
+        if done:
+            pid = None
+            return False
+        return True
 
     tid = GLib.timeout_add(int(max(0.05, seconds) * 1000), on_timeout)
     pid = GLib.timeout_add(50, on_poll) if stop_when is not None else None
     try:
         loop.run()
     finally:
-        GLib.source_remove(tid)
+        if tid is not None:
+            GLib.source_remove(tid)
         if pid is not None:
             GLib.source_remove(pid)
 
@@ -481,7 +490,9 @@ class QcyGattSession:
             if bat.has_any:
                 self.battery = bat
 
-        wanted = [CMD_ANC_LEGACY, CMD_GAME_MODE, CMD_BATTERY]
+        wanted = [CMD_ANC_LEGACY, CMD_GAME_MODE]
+        if not self.battery.has_any:
+            wanted.append(CMD_BATTERY)
         self._seen_cmds.clear()
         for idx, cid in enumerate(wanted):
             self.write_cmd(encode_request(cid))
