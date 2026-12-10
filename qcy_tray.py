@@ -1,0 +1,1434 @@
+#!/usr/bin/python3
+"""Standalone system tray widget for QCY Melobuds ANC (HT05) on Ubuntu/GNOME."""
+
+from __future__ import annotations
+
+import os
+import signal
+import sys
+from collections import deque
+from dataclasses import dataclass, field
+from typing import Any, Callable
+
+from gi.repository import Gio, GLib
+
+from qcy_ble import load_mac_cache, mac_to_dev_path, save_mac_cache
+from qcy_proto import (
+    CHAR_BATTERY,
+    CHAR_CMD,
+    CHAR_NOTIFY,
+    CHAR_VERSION,
+    CMD_ANC_LEGACY,
+    CMD_ANC_SETTING,
+    CMD_BATTERY,
+    CMD_GAME_MODE,
+    CMD_VERSION,
+    QCY_ALT_COMPANY_IDS,
+    SERVICE_MAIN,
+    AncState,
+    BatteryState,
+    QcyAdvert,
+    decode_anc_legacy,
+    decode_anc_setting,
+    decode_frame,
+    decode_game_mode,
+    decode_version,
+    encode_anc,
+    encode_game_mode,
+    encode_request,
+    parse_advert,
+    parse_battery_payload,
+)
+
+APP_BUS_NAME = "io.github.guiazevedo04.QcyMelobudsTray"
+SNI_PATH = "/StatusNotifierItem"
+MENU_PATH = "/MenuBar"
+WATCHER_NAME = "org.kde.StatusNotifierWatcher"
+WATCHER_PATH = "/StatusNotifierWatcher"
+WATCHER_IFACE = "org.kde.StatusNotifierWatcher"
+SNI_IFACE = "org.kde.StatusNotifierItem"
+DBUSMENU_IFACE = "com.canonical.dbusmenu"
+
+BLUEZ_SERVICE = "org.bluez"
+ADAPTER_PATH = "/org/bluez/hci0"
+OM_IFACE = "org.freedesktop.DBus.ObjectManager"
+PROPS_IFACE = "org.freedesktop.DBus.Properties"
+ADAPTER_IFACE = "org.bluez.Adapter1"
+DEVICE_IFACE = "org.bluez.Device1"
+BATTERY_IFACE = "org.bluez.Battery1"
+GATT_SERVICE_IFACE = "org.bluez.GattService1"
+GATT_CHAR_IFACE = "org.bluez.GattCharacteristic1"
+
+SNI_XML = """
+<node>
+  <interface name="org.kde.StatusNotifierItem">
+    <method name="ContextMenu">
+      <arg name="x" type="i" direction="in"/>
+      <arg name="y" type="i" direction="in"/>
+    </method>
+    <method name="Activate">
+      <arg name="x" type="i" direction="in"/>
+      <arg name="y" type="i" direction="in"/>
+    </method>
+    <method name="SecondaryActivate">
+      <arg name="x" type="i" direction="in"/>
+      <arg name="y" type="i" direction="in"/>
+    </method>
+    <method name="XAyatanaSecondaryActivate">
+      <arg name="timestamp" type="u" direction="in"/>
+    </method>
+    <method name="Scroll">
+      <arg name="delta" type="i" direction="in"/>
+      <arg name="orientation" type="s" direction="in"/>
+    </method>
+    <signal name="NewTitle"/>
+    <signal name="NewIcon"/>
+    <signal name="NewAttentionIcon"/>
+    <signal name="NewOverlayIcon"/>
+    <signal name="NewToolTip"/>
+    <signal name="NewStatus">
+      <arg name="status" type="s"/>
+    </signal>
+    <signal name="XAyatanaNewLabel">
+      <arg name="label" type="s"/>
+      <arg name="guide" type="s"/>
+    </signal>
+    <property name="Category" type="s" access="read"/>
+    <property name="Id" type="s" access="read"/>
+    <property name="Title" type="s" access="read"/>
+    <property name="Status" type="s" access="read"/>
+    <property name="IconName" type="s" access="read"/>
+    <property name="IconThemePath" type="s" access="read"/>
+    <property name="IconAccessibleDesc" type="s" access="read"/>
+    <property name="AttentionIconName" type="s" access="read"/>
+    <property name="OverlayIconName" type="s" access="read"/>
+    <property name="ToolTip" type="(sa(iiay)ss)" access="read"/>
+    <property name="ItemIsMenu" type="b" access="read"/>
+    <property name="Menu" type="o" access="read"/>
+    <property name="XAyatanaLabel" type="s" access="read"/>
+    <property name="XAyatanaLabelGuide" type="s" access="read"/>
+    <property name="XAyatanaOrderingIndex" type="u" access="read"/>
+  </interface>
+</node>
+"""
+
+DBUSMENU_XML = """
+<node>
+  <interface name="com.canonical.dbusmenu">
+    <method name="GetLayout">
+      <arg name="parentId" type="i" direction="in"/>
+      <arg name="recursionDepth" type="i" direction="in"/>
+      <arg name="propertyNames" type="as" direction="in"/>
+      <arg name="revision" type="u" direction="out"/>
+      <arg name="layout" type="(ia{sv}av)" direction="out"/>
+    </method>
+    <method name="GetGroupProperties">
+      <arg name="ids" type="ai" direction="in"/>
+      <arg name="propertyNames" type="as" direction="in"/>
+      <arg name="properties" type="a(ia{sv})" direction="out"/>
+    </method>
+    <method name="GetProperty">
+      <arg name="id" type="i" direction="in"/>
+      <arg name="name" type="s" direction="in"/>
+      <arg name="value" type="v" direction="out"/>
+    </method>
+    <method name="Event">
+      <arg name="id" type="i" direction="in"/>
+      <arg name="eventId" type="s" direction="in"/>
+      <arg name="data" type="v" direction="in"/>
+      <arg name="timestamp" type="u" direction="in"/>
+    </method>
+    <method name="EventGroup">
+      <arg name="events" type="a(isvu)" direction="in"/>
+      <arg name="idErrors" type="ai" direction="out"/>
+    </method>
+    <method name="AboutToShow">
+      <arg name="id" type="i" direction="in"/>
+      <arg name="needUpdate" type="b" direction="out"/>
+    </method>
+    <method name="AboutToShowGroup">
+      <arg name="ids" type="ai" direction="in"/>
+      <arg name="updatesNeeded" type="ai" direction="out"/>
+      <arg name="idErrors" type="ai" direction="out"/>
+    </method>
+    <signal name="ItemsPropertiesUpdated">
+      <arg name="updatedProps" type="a(ia{sv})"/>
+      <arg name="removedProps" type="a(ias)"/>
+    </signal>
+    <signal name="LayoutUpdated">
+      <arg name="revision" type="u"/>
+      <arg name="parent" type="i"/>
+    </signal>
+    <signal name="ItemActivationRequested">
+      <arg name="id" type="i"/>
+      <arg name="timestamp" type="u"/>
+    </signal>
+    <property name="Version" type="u" access="read"/>
+    <property name="TextDirection" type="s" access="read"/>
+    <property name="Status" type="s" access="read"/>
+    <property name="IconThemePath" type="as" access="read"/>
+  </interface>
+</node>
+"""
+
+
+@dataclass
+class TrayState:
+    classic_connected: bool = False
+    classic_name: str = "QCY Melobuds ANC"
+    classic_mac: str = ""
+    hfp_battery: int | None = None
+    ble_connected: bool = False
+    ble_mac: str | None = None
+    ble_busy: bool = False
+    ble_note: str | None = None
+    firmware: str | None = None
+    battery: BatteryState = field(default_factory=BatteryState)
+    anc: AncState | None = None
+    game_mode: bool | None = None
+
+
+def _fmt_bud(pct: int | None, chg: bool) -> str | None:
+    if pct is None:
+        return None
+    return f"{pct}%{'⚡' if chg else ''}"
+
+
+def format_battery_line(state: TrayState) -> str:
+    b = state.battery
+    parts: list[str] = []
+    left = _fmt_bud(b.left, b.left_charging)
+    right = _fmt_bud(b.right, b.right_charging)
+    case = _fmt_bud(b.case, b.case_charging)
+    if left:
+        parts.append(f"L {left}")
+    if right:
+        parts.append(f"R {right}")
+    if case:
+        parts.append(f"Case {case}")
+    if parts:
+        return " · ".join(parts)
+    if state.hfp_battery is not None:
+        return f"{state.hfp_battery}% (HFP)"
+    return "n/a"
+
+
+def format_anc_label(anc: AncState | None) -> str:
+    if anc is None:
+        return "Unknown"
+    if anc.mode == "anc":
+        if anc.scene and anc.level is not None:
+            return f"ANC ({anc.scene.capitalize()} {anc.level})"
+        return "ANC"
+    if anc.mode == "transparency":
+        if anc.level is not None:
+            return f"Transparency ({anc.level})"
+        return "Transparency"
+    if anc.mode == "off":
+        return "Off"
+    return "Unknown"
+
+
+def format_tray_label(state: TrayState) -> str:
+    if not state.classic_connected and not state.ble_connected:
+        return ""
+
+    parts: list[str] = []
+    b = state.battery
+    if b.left is not None and b.right is not None:
+        parts.append(f"{min(b.left, b.right)}%")
+    elif b.left is not None:
+        parts.append(f"{b.left}%")
+    elif b.right is not None:
+        parts.append(f"{b.right}%")
+    elif state.hfp_battery is not None:
+        parts.append(f"{state.hfp_battery}%")
+
+    if state.ble_connected:
+        if state.anc is not None:
+            if state.anc.mode == "anc":
+                parts.append("ANC")
+            elif state.anc.mode == "transparency":
+                parts.append("Trans")
+            elif state.anc.mode == "off":
+                parts.append("Normal")
+        if state.game_mode is True:
+            parts.append("G")
+
+    return " · ".join(parts)
+
+
+def format_tooltip(state: TrayState) -> tuple[str, str]:
+    title = state.classic_name or "QCY Melobuds ANC"
+    if not state.classic_connected and not state.ble_connected:
+        return title, "Disconnected"
+
+    lines = [f"Battery: {format_battery_line(state)}"]
+    if state.ble_connected:
+        lines.append(f"ANC: {format_anc_label(state.anc)}")
+        gm = "On" if state.game_mode is True else "Off" if state.game_mode is False else "Unknown"
+        lines.append(f"Game Mode: {gm}")
+        if state.firmware:
+            lines.append(f"FW: {state.firmware}")
+    else:
+        lines.append("BLE: connecting..." if state.ble_busy else (state.ble_note or "BLE sleeping"))
+    return title, "\n".join(lines)
+
+
+@dataclass
+class MenuNode:
+    id: int
+    props: dict[str, GLib.Variant] = field(default_factory=dict)
+    children: list[MenuNode] = field(default_factory=list)
+    on_click: Callable[[], None] | None = None
+
+
+def _item(
+    item_id: int,
+    label: str,
+    *,
+    enabled: bool = True,
+    toggle_type: str | None = None,
+    checked: bool | None = None,
+    submenu: list[MenuNode] | None = None,
+    on_click: Callable[[], None] | None = None,
+) -> MenuNode:
+    props: dict[str, GLib.Variant] = {
+        "label": GLib.Variant("s", label),
+        "enabled": GLib.Variant("b", enabled),
+        "visible": GLib.Variant("b", True),
+    }
+    if toggle_type is not None:
+        props["toggle-type"] = GLib.Variant("s", toggle_type)
+        props["toggle-state"] = GLib.Variant("i", 1 if checked else 0)
+    if submenu is not None:
+        props["children-display"] = GLib.Variant("s", "submenu")
+    return MenuNode(id=item_id, props=props, children=submenu or [], on_click=on_click)
+
+
+def _separator(item_id: int) -> MenuNode:
+    return MenuNode(
+        id=item_id,
+        props={
+            "type": GLib.Variant("s", "separator"),
+            "visible": GLib.Variant("b", True),
+        },
+    )
+
+
+def build_menu_tree(state: TrayState, handlers: dict[str, Callable[..., None]]) -> MenuNode:
+    next_id = 1
+
+    def alloc_id() -> int:
+        nonlocal next_id
+        val = next_id
+        next_id += 1
+        return val
+
+    conn_text = "Connected" if state.classic_connected else "Disconnected"
+    header_label = f"{state.classic_name or 'QCY Melobuds ANC'} — {conn_text}"
+    bat_label = f"Battery: {format_battery_line(state)}"
+
+    ble_ready = state.ble_connected
+    anc_mode = state.anc.mode if state.anc else None
+    anc_scene = state.anc.scene if state.anc else None
+    anc_level = state.anc.level if state.anc else None
+
+    scene_children: list[MenuNode] = []
+    for scene_key, scene_title in (
+        ("noisy", "Noisy"),
+        ("commuting", "Commuting"),
+        ("indoor", "Indoor"),
+    ):
+        for lvl in (1, 2, 3):
+            is_cur = anc_mode == "anc" and anc_scene == scene_key and anc_level == lvl
+            scene_children.append(
+                _item(
+                    alloc_id(),
+                    f"{scene_title} · Level {lvl}",
+                    enabled=ble_ready,
+                    toggle_type="radio",
+                    checked=is_cur,
+                    on_click=lambda s=scene_key, l=lvl: handlers["set_anc"](s, l),
+                )
+            )
+    scene_children.append(_separator(alloc_id()))
+    for lvl in range(0, 7):
+        is_cur = anc_mode == "transparency" and anc_level == lvl
+        scene_children.append(
+            _item(
+                alloc_id(),
+                f"Transparency · Level {lvl}",
+                enabled=ble_ready,
+                toggle_type="radio",
+                checked=is_cur,
+                on_click=lambda l=lvl: handlers["set_anc"]("transparency", l),
+            )
+        )
+
+    reconnect_label = "Connecting BLE..." if state.ble_busy else ("Refresh BLE" if ble_ready else "Reconnect BLE")
+    children = [
+        _item(alloc_id(), header_label, enabled=False),
+        _item(alloc_id(), bat_label, enabled=False),
+        _separator(alloc_id()),
+        _item(
+            alloc_id(),
+            "ANC",
+            enabled=ble_ready,
+            toggle_type="radio",
+            checked=(anc_mode == "anc"),
+            on_click=lambda: handlers["set_anc"]("anc", None),
+        ),
+        _item(
+            alloc_id(),
+            "Transparency",
+            enabled=ble_ready,
+            toggle_type="radio",
+            checked=(anc_mode == "transparency"),
+            on_click=lambda: handlers["set_anc"]("transparency", None),
+        ),
+        _item(
+            alloc_id(),
+            "Off (Normal)",
+            enabled=ble_ready,
+            toggle_type="radio",
+            checked=(anc_mode == "off"),
+            on_click=lambda: handlers["set_anc"]("off", None),
+        ),
+        _item(
+            alloc_id(),
+            "ANC Scene & Level",
+            enabled=ble_ready,
+            submenu=scene_children,
+        ),
+        _separator(alloc_id()),
+        _item(
+            alloc_id(),
+            "Game Mode",
+            enabled=ble_ready,
+            toggle_type="checkmark",
+            checked=bool(state.game_mode),
+            on_click=lambda: handlers["toggle_game"](),
+        ),
+        _separator(alloc_id()),
+        _item(
+            alloc_id(),
+            reconnect_label,
+            enabled=not state.ble_busy,
+            on_click=lambda: handlers["reconnect"](),
+        ),
+        _item(
+            alloc_id(),
+            "Quit",
+            enabled=True,
+            on_click=lambda: handlers["quit"](),
+        ),
+    ]
+    return MenuNode(id=0, props={"children-display": GLib.Variant("s", "submenu")}, children=children)
+
+
+class MenuExporter:
+    """Exports com.canonical.dbusmenu on a Gio.DBusConnection."""
+
+    def __init__(self, handlers: dict[str, Callable[..., None]]) -> None:
+        self.handlers = handlers
+        self.revision = 1
+        self._nodes: dict[int, MenuNode] = {}
+        self._root = MenuNode(id=0)
+        self._conn: Gio.DBusConnection | None = None
+        self._reg_id: int = 0
+        self.update_state(TrayState())
+
+    def _index(self, node: MenuNode) -> None:
+        self._nodes[node.id] = node
+        for child in node.children:
+            self._index(child)
+
+    def update_state(self, state: TrayState) -> None:
+        self._root = build_menu_tree(state, self.handlers)
+        self._nodes.clear()
+        self._index(self._root)
+        self.revision += 1
+        if self._conn is not None:
+            try:
+                self._conn.emit_signal(
+                    None,
+                    MENU_PATH,
+                    DBUSMENU_IFACE,
+                    "LayoutUpdated",
+                    GLib.Variant("(ui)", (self.revision, 0)),
+                )
+            except GLib.Error:
+                pass
+
+    def _filter_props(self, node: MenuNode, prop_names: list[str]) -> dict[str, GLib.Variant]:
+        if not prop_names:
+            return dict(node.props)
+        return {k: v for k, v in node.props.items() if k in prop_names}
+
+    def encode_layout_node(self, node: MenuNode, depth: int, prop_names: list[str]) -> GLib.Variant:
+        props = self._filter_props(node, prop_names)
+        if depth == 0:
+            children_variants: list[GLib.Variant] = []
+        else:
+            next_depth = depth - 1 if depth > 0 else -1
+            children_variants = [
+                self.encode_layout_node(c, next_depth, prop_names) for c in node.children
+            ]
+        return GLib.Variant("(ia{sv}av)", (node.id, props, children_variants))
+
+    def get_layout(self, parent_id: int, depth: int, prop_names: list[str]) -> tuple[int, GLib.Variant]:
+        node = self._nodes.get(parent_id, self._root)
+        return self.revision, self.encode_layout_node(node, depth, prop_names)
+
+    def get_group_properties(
+        self, ids: list[int], prop_names: list[str]
+    ) -> list[tuple[int, dict[str, GLib.Variant]]]:
+        out: list[tuple[int, dict[str, GLib.Variant]]] = []
+        for item_id in ids:
+            node = self._nodes.get(item_id)
+            if node is not None:
+                out.append((item_id, self._filter_props(node, prop_names)))
+        return out
+
+    def handle_event(self, item_id: int, event_id: str) -> None:
+        if event_id != "clicked":
+            return
+        node = self._nodes.get(item_id)
+        if node and node.on_click is not None:
+            node.on_click()
+
+    def register(self, conn: Gio.DBusConnection) -> None:
+        self._conn = conn
+        info = Gio.DBusNodeInfo.new_for_xml(DBUSMENU_XML).interfaces[0]
+        self._reg_id = conn.register_object(
+            MENU_PATH,
+            info,
+            self._on_method_call,
+            self._on_get_property,
+            None,
+        )
+
+    def unregister(self) -> None:
+        if self._conn is not None and self._reg_id:
+            self._conn.unregister_object(self._reg_id)
+            self._reg_id = 0
+
+    def _on_get_property(self, conn, sender, path, iface, prop_name):
+        if prop_name == "Version":
+            return GLib.Variant("u", 3)
+        if prop_name == "TextDirection":
+            return GLib.Variant("s", "ltr")
+        if prop_name == "Status":
+            return GLib.Variant("s", "normal")
+        if prop_name == "IconThemePath":
+            return GLib.Variant("as", [])
+        return None
+
+    def _on_method_call(self, conn, sender, path, iface, method, params, invocation):
+        args = params.unpack()
+        if method == "GetLayout":
+            parent_id, depth, prop_names = args
+            rev, layout = self.get_layout(parent_id, depth, list(prop_names))
+            invocation.return_value(GLib.Variant.new_tuple(GLib.Variant("u", rev), layout))
+            return
+        if method == "GetGroupProperties":
+            ids, prop_names = args
+            props_list = self.get_group_properties(list(ids), list(prop_names))
+            invocation.return_value(GLib.Variant("(a(ia{sv}))", (props_list,)))
+            return
+        if method == "GetProperty":
+            item_id, name = args
+            node = self._nodes.get(item_id)
+            val = node.props.get(name) if node else None
+            if val is None:
+                val = GLib.Variant("s", "")
+            invocation.return_value(GLib.Variant("(v)", (val,)))
+            return
+        if method == "Event":
+            item_id, event_id, _data, _ts = args
+            self.handle_event(item_id, event_id)
+            invocation.return_value(None)
+            return
+        if method == "EventGroup":
+            for item_id, event_id, _data, _ts in args[0]:
+                self.handle_event(item_id, event_id)
+            invocation.return_value(GLib.Variant("(ai)", ([],)))
+            return
+        if method == "AboutToShow":
+            invocation.return_value(GLib.Variant("(b)", (False,)))
+            return
+        if method == "AboutToShowGroup":
+            invocation.return_value(GLib.Variant("(aiai)", ([], [])))
+            return
+        invocation.return_dbus_error("org.freedesktop.DBus.Error.UnknownMethod", f"Unknown {method}")
+
+
+class StatusNotifierExporter:
+    """Exports org.kde.StatusNotifierItem and registers with StatusNotifierWatcher."""
+
+    def __init__(self, state: TrayState) -> None:
+        self.state = state
+        self._conn: Gio.DBusConnection | None = None
+        self._reg_id: int = 0
+        self._watch_id: int = 0
+
+    def register(self, conn: Gio.DBusConnection) -> None:
+        self._conn = conn
+        info = Gio.DBusNodeInfo.new_for_xml(SNI_XML).interfaces[0]
+        self._reg_id = conn.register_object(
+            SNI_PATH,
+            info,
+            self._on_method_call,
+            self._on_get_property,
+            None,
+        )
+        self._watch_id = Gio.bus_watch_name_on_connection(
+            conn,
+            WATCHER_NAME,
+            Gio.BusNameWatcherFlags.NONE,
+            self._on_watcher_appeared,
+            None,
+        )
+
+    def unregister(self) -> None:
+        if self._watch_id:
+            Gio.bus_unwatch_name(self._watch_id)
+            self._watch_id = 0
+        if self._conn is not None and self._reg_id:
+            self._conn.unregister_object(self._reg_id)
+            self._reg_id = 0
+
+    def _on_watcher_appeared(self, conn: Gio.DBusConnection, name: str, owner: str) -> None:
+        conn.call(
+            WATCHER_NAME,
+            WATCHER_PATH,
+            WATCHER_IFACE,
+            "RegisterStatusNotifierItem",
+            GLib.Variant("(s)", (SNI_PATH,)),
+            None,
+            Gio.DBusCallFlags.NONE,
+            5000,
+            None,
+            self._on_register_done,
+        )
+
+    def _on_register_done(self, conn, res) -> None:
+        try:
+            conn.call_finish(res)
+        except GLib.Error as exc:
+            print(f"StatusNotifierItem registration warning: {exc.message}", file=sys.stderr)
+
+    def update_state(self, state: TrayState) -> None:
+        self.state = state
+        if self._conn is None:
+            return
+        label = format_tray_label(state)
+        for sig, arg in (
+            ("XAyatanaNewLabel", GLib.Variant("(ss)", (label, ""))),
+            ("NewToolTip", None),
+            ("NewIcon", None),
+            ("NewStatus", GLib.Variant("(s)", ("Active",))),
+        ):
+            try:
+                self._conn.emit_signal(None, SNI_PATH, SNI_IFACE, sig, arg)
+            except GLib.Error:
+                pass
+
+    def _icon_name(self) -> str:
+        return "audio-headphones-symbolic"
+
+    def _on_get_property(self, conn, sender, path, iface, prop_name):
+        title, body = format_tooltip(self.state)
+        label = format_tray_label(self.state)
+        mapping = {
+            "Category": GLib.Variant("s", "Hardware"),
+            "Id": GLib.Variant("s", "qcy-melobuds-anc"),
+            "Title": GLib.Variant("s", title),
+            "Status": GLib.Variant("s", "Active"),
+            "IconName": GLib.Variant("s", self._icon_name()),
+            "IconThemePath": GLib.Variant("s", ""),
+            "IconAccessibleDesc": GLib.Variant("s", title),
+            "AttentionIconName": GLib.Variant("s", ""),
+            "OverlayIconName": GLib.Variant("s", ""),
+            "ToolTip": GLib.Variant("(sa(iiay)ss)", (self._icon_name(), [], title, body)),
+            "ItemIsMenu": GLib.Variant("b", True),
+            "Menu": GLib.Variant("o", MENU_PATH),
+            "XAyatanaLabel": GLib.Variant("s", label),
+            "XAyatanaLabelGuide": GLib.Variant("s", ""),
+            "XAyatanaOrderingIndex": GLib.Variant("u", 0),
+        }
+        return mapping.get(prop_name)
+
+    def _on_method_call(self, conn, sender, path, iface, method, params, invocation):
+        if method in ("ContextMenu", "Activate", "SecondaryActivate", "XAyatanaSecondaryActivate", "Scroll"):
+            invocation.return_value(None)
+            return
+        invocation.return_dbus_error("org.freedesktop.DBus.Error.UnknownMethod", f"Unknown {method}")
+
+
+class BluezTrayController:
+    """Maintains persistent BlueZ BLE GATT state without disturbing Classic audio."""
+
+    def __init__(self, on_state_changed: Callable[[TrayState], None]) -> None:
+        self.bus = Gio.bus_get_sync(Gio.BusType.SYSTEM, None)
+        self.on_state_changed = on_state_changed
+        self.state = TrayState()
+
+        self.classic_path: str | None = None
+        self.ble_path: str | None = None
+        self.chars: dict[str, tuple[str, list[str]]] = {}
+        self.notify_paths: list[str] = []
+
+        self._sub_ids: list[int] = []
+        self._write_queue: deque[bytes] = deque()
+        self._writing = False
+        self._scanning = False
+        self._scan_timer_id: int | None = None
+        self._attach_timer_id: int | None = None
+        self._poll_timer_id: int | None = None
+        self._closing = False
+
+    def start(self) -> None:
+        self._sub_ids.append(
+            self.bus.signal_subscribe(
+                BLUEZ_SERVICE,
+                PROPS_IFACE,
+                "PropertiesChanged",
+                None,
+                None,
+                Gio.DBusSignalFlags.NONE,
+                self._on_props_changed,
+            )
+        )
+        self._sub_ids.append(
+            self.bus.signal_subscribe(
+                BLUEZ_SERVICE,
+                OM_IFACE,
+                "InterfacesAdded",
+                "/",
+                None,
+                Gio.DBusSignalFlags.NONE,
+                self._on_interfaces_added,
+            )
+        )
+        self._poll_timer_id = GLib.timeout_add_seconds(60, self._on_battery_poll)
+        self.refresh_all()
+
+    def stop(self) -> None:
+        self._closing = True
+        for tid_attr in ("_scan_timer_id", "_attach_timer_id", "_poll_timer_id"):
+            tid = getattr(self, tid_attr)
+            if tid is not None:
+                GLib.source_remove(tid)
+                setattr(self, tid_attr, None)
+        if self._scanning:
+            self._stop_discovery()
+        for sid in self._sub_ids:
+            self.bus.signal_unsubscribe(sid)
+        self._sub_ids.clear()
+        self._teardown_ble(disconnect_ble=True)
+
+    def _emit_state(self) -> None:
+        self.on_state_changed(self.state)
+
+    def _get_managed_objects(self) -> dict[str, dict[str, dict[str, Any]]]:
+        res = self.bus.call_sync(
+            BLUEZ_SERVICE,
+            "/",
+            OM_IFACE,
+            "GetManagedObjects",
+            None,
+            GLib.VariantType("(a{oa{sa{sv}}})"),
+            Gio.DBusCallFlags.NONE,
+            5000,
+            None,
+        )
+        return res.unpack()[0]
+
+    def refresh_all(self) -> None:
+        try:
+            objs = self._get_managed_objects()
+        except GLib.Error as exc:
+            self.state.ble_note = f"BlueZ error: {exc.message}"
+            self._emit_state()
+            return
+
+        self._update_classic_from_objects(objs)
+        self._emit_state()
+
+        if self.state.classic_connected and not self.state.ble_connected and not self.state.ble_busy:
+            self.attach_ble()
+
+    def _update_classic_from_objects(self, objs: dict[str, dict[str, dict[str, Any]]]) -> None:
+        candidates: list[tuple[str, dict[str, Any], int | None]] = []
+        for path, ifaces in objs.items():
+            dev = ifaces.get(DEVICE_IFACE)
+            if not dev:
+                continue
+            name = str(dev.get("Name", "") or dev.get("Alias", ""))
+            paired = bool(dev.get("Paired", False))
+            if paired and "melobuds anc" in name.lower():
+                bat_iface = ifaces.get(BATTERY_IFACE)
+                bat_pct = int(bat_iface["Percentage"]) if bat_iface and "Percentage" in bat_iface else None
+                candidates.append((path, dev, bat_pct))
+
+        if not candidates:
+            return
+        candidates.sort(key=lambda item: (bool(item[1].get("Connected", False)), item[2] is not None), reverse=True)
+        path, dev, bat_pct = candidates[0]
+        self.classic_path = path
+        self.state.classic_mac = str(dev.get("Address", "")).upper()
+        self.state.classic_name = str(dev.get("Name", "") or dev.get("Alias", "QCY Melobuds ANC"))
+        self.state.classic_connected = bool(dev.get("Connected", False))
+        self.state.hfp_battery = bat_pct
+
+    def attach_ble(self) -> None:
+        if self._closing or self.state.ble_busy:
+            return
+        self.state.ble_busy = True
+        self.state.ble_note = None
+        self._emit_state()
+
+        try:
+            objs = self._get_managed_objects()
+        except GLib.Error as exc:
+            self.state.ble_busy = False
+            self.state.ble_note = f"BlueZ error: {exc.message}"
+            self._emit_state()
+            return
+
+        if self.state.classic_mac:
+            cached = load_mac_cache().get(self.state.classic_mac)
+            if cached and cached.get("ble_mac"):
+                c_mac = str(cached["ble_mac"]).upper()
+                c_path = mac_to_dev_path(c_mac)
+                if c_path in objs:
+                    self._connect_ble_path(c_path, c_mac, fallback_scan=True)
+                    return
+
+        self._start_le_scan(objs)
+
+    def _start_le_scan(self, objs: dict[str, dict[str, dict[str, Any]]] | None = None) -> None:
+        if self._closing:
+            return
+        if objs is not None:
+            for path, ifaces in objs.items():
+                dev = ifaces.get(DEVICE_IFACE)
+                if dev and self._check_advert(path, dev):
+                    return
+
+        try:
+            self.bus.call_sync(
+                BLUEZ_SERVICE,
+                ADAPTER_PATH,
+                ADAPTER_IFACE,
+                "SetDiscoveryFilter",
+                GLib.Variant("(a{sv})", ({"Transport": GLib.Variant("s", "le"), "DuplicateData": GLib.Variant("b", True)},)),
+                None,
+                Gio.DBusCallFlags.NONE,
+                3000,
+                None,
+            )
+            self.bus.call_sync(
+                BLUEZ_SERVICE,
+                ADAPTER_PATH,
+                ADAPTER_IFACE,
+                "StartDiscovery",
+                None,
+                None,
+                Gio.DBusCallFlags.NONE,
+                3000,
+                None,
+            )
+            self._scanning = True
+        except GLib.Error as exc:
+            if "InProgress" not in exc.message:
+                self.state.ble_busy = False
+                self.state.ble_note = "BLE scan unavailable"
+                self._emit_state()
+                return
+
+        if self._scan_timer_id is not None:
+            GLib.source_remove(self._scan_timer_id)
+        self._scan_timer_id = GLib.timeout_add_seconds(8, self._on_scan_timeout)
+
+    def _stop_discovery(self) -> None:
+        if self._scan_timer_id is not None:
+            GLib.source_remove(self._scan_timer_id)
+            self._scan_timer_id = None
+        if not self._scanning:
+            return
+        self._scanning = False
+        try:
+            self.bus.call_sync(
+                BLUEZ_SERVICE,
+                ADAPTER_PATH,
+                ADAPTER_IFACE,
+                "StopDiscovery",
+                None,
+                None,
+                Gio.DBusCallFlags.NONE,
+                2000,
+                None,
+            )
+        except GLib.Error:
+            pass
+
+    def _on_scan_timeout(self) -> bool:
+        self._scan_timer_id = None
+        self._stop_discovery()
+        if not self.state.ble_connected and self.state.ble_busy:
+            self.state.ble_busy = False
+            self.state.ble_note = "BLE sleeping (wake via case/reconnect)"
+            self._emit_state()
+        return False
+
+    def _extract_advert(self, props: dict[str, Any]) -> QcyAdvert | None:
+        mfr = props.get("ManufacturerData")
+        if not mfr:
+            return None
+        for cid in QCY_ALT_COMPANY_IDS:
+            if cid in mfr:
+                return parse_advert(bytes(mfr[cid]))
+        return None
+
+    def _check_advert(self, path: str, props: dict[str, Any]) -> bool:
+        if not path.startswith(ADAPTER_PATH + "/"):
+            return False
+        adv = self._extract_advert(props)
+        if adv is None:
+            return False
+        if self.state.classic_mac and not adv.matches_mac(self.state.classic_mac):
+            return False
+
+        ble_mac = str(props.get("Address", "")).upper()
+        if not ble_mac and "/dev_" in path:
+            ble_mac = path.rsplit("/dev_", 1)[-1].replace("_", ":").upper()
+
+        if adv.battery.has_any:
+            self.state.battery = adv.battery
+        if self.state.classic_mac and ble_mac:
+            save_mac_cache(self.state.classic_mac, ble_mac, adv.vendor_id)
+        self._stop_discovery()
+        self._connect_ble_path(path, ble_mac, fallback_scan=False)
+        return True
+
+    def _connect_ble_path(self, ble_path: str, ble_mac: str, fallback_scan: bool) -> None:
+        self.ble_path = ble_path
+        self.state.ble_mac = ble_mac
+        try:
+            res = self.bus.call_sync(
+                BLUEZ_SERVICE,
+                ble_path,
+                PROPS_IFACE,
+                "GetAll",
+                GLib.Variant("(s)", (DEVICE_IFACE,)),
+                GLib.VariantType("(a{sv})"),
+                Gio.DBusCallFlags.NONE,
+                3000,
+                None,
+            )
+            props = res.unpack()[0]
+        except GLib.Error:
+            if fallback_scan:
+                self._start_le_scan()
+            else:
+                self.state.ble_busy = False
+                self.state.ble_note = "BLE device lost"
+                self._emit_state()
+            return
+
+        if bool(props.get("ServicesResolved", False)):
+            self._setup_gatt()
+            return
+
+        if bool(props.get("Connected", False)):
+            return
+
+        self.bus.call(
+            BLUEZ_SERVICE,
+            ble_path,
+            DEVICE_IFACE,
+            "Connect",
+            None,
+            None,
+            Gio.DBusCallFlags.NONE,
+            12000,
+            None,
+            lambda conn, res_async: self._on_ble_connect_done(conn, res_async, fallback_scan),
+        )
+
+    def _on_ble_connect_done(self, conn: Gio.DBusConnection, res: Gio.AsyncResult, fallback_scan: bool) -> None:
+        if self._closing:
+            return
+        try:
+            conn.call_finish(res)
+        except GLib.Error as exc:
+            if fallback_scan:
+                self._start_le_scan()
+                return
+            self.state.ble_busy = False
+            self.state.ble_note = f"BLE connect failed: {exc.message}"
+            self._emit_state()
+            return
+
+        try:
+            resolved = self.bus.call_sync(
+                BLUEZ_SERVICE,
+                self.ble_path,
+                PROPS_IFACE,
+                "Get",
+                GLib.Variant("(ss)", (DEVICE_IFACE, "ServicesResolved")),
+                GLib.VariantType("(v)"),
+                Gio.DBusCallFlags.NONE,
+                3000,
+                None,
+            ).unpack()[0]
+            if resolved:
+                self._setup_gatt()
+        except GLib.Error:
+            pass
+
+    def _setup_gatt(self) -> None:
+        if self._closing or not self.ble_path:
+            return
+        try:
+            objs = self._get_managed_objects()
+        except GLib.Error as exc:
+            self.state.ble_busy = False
+            self.state.ble_note = f"GATT error: {exc.message}"
+            self._emit_state()
+            return
+
+        service_path = None
+        for path, ifaces in objs.items():
+            svc = ifaces.get(GATT_SERVICE_IFACE)
+            if svc and str(svc.get("Device", "")) == self.ble_path and str(svc.get("UUID", "")).lower() == SERVICE_MAIN:
+                service_path = path
+                break
+
+        if not service_path:
+            self.state.ble_busy = False
+            self.state.ble_note = "QCY service 0xA001 not found"
+            self._emit_state()
+            return
+
+        self.chars.clear()
+        for path, ifaces in objs.items():
+            ch = ifaces.get(GATT_CHAR_IFACE)
+            if ch and str(ch.get("Service", "")) == service_path:
+                uuid = str(ch.get("UUID", "")).lower()
+                flags = [str(f) for f in ch.get("Flags", [])]
+                self.chars[uuid] = (path, flags)
+
+        if CHAR_CMD not in self.chars or CHAR_NOTIFY not in self.chars:
+            self.state.ble_busy = False
+            self.state.ble_note = "Missing 1001/1002 characteristics"
+            self._emit_state()
+            return
+
+        for uuid in (CHAR_NOTIFY, CHAR_BATTERY):
+            entry = self.chars.get(uuid)
+            if not entry:
+                continue
+            c_path, flags = entry
+            if "notify" in flags or "indicate" in flags:
+                self.bus.call(
+                    BLUEZ_SERVICE,
+                    c_path,
+                    GATT_CHAR_IFACE,
+                    "StartNotify",
+                    None,
+                    None,
+                    Gio.DBusCallFlags.NONE,
+                    4000,
+                    None,
+                    lambda c, r, p=c_path: self._on_notify_started(c, r, p),
+                )
+
+        self.state.ble_connected = True
+        self.state.ble_busy = False
+        self.state.ble_note = None
+        self._emit_state()
+
+        self._read_char_async(CHAR_VERSION, self._on_version_read)
+        self._read_char_async(CHAR_BATTERY, self._on_battery_read)
+        self.enqueue_write(encode_request(CMD_ANC_LEGACY))
+        self.enqueue_write(encode_request(CMD_GAME_MODE))
+
+    def _on_notify_started(self, conn: Gio.DBusConnection, res: Gio.AsyncResult, c_path: str) -> None:
+        try:
+            conn.call_finish(res)
+            if c_path not in self.notify_paths:
+                self.notify_paths.append(c_path)
+        except GLib.Error:
+            pass
+
+    def _read_char_async(self, uuid: str, callback: Callable[[bytes], None]) -> None:
+        entry = self.chars.get(uuid)
+        if not entry:
+            return
+        c_path, flags = entry
+        if "read" not in flags:
+            return
+        self.bus.call(
+            BLUEZ_SERVICE,
+            c_path,
+            GATT_CHAR_IFACE,
+            "ReadValue",
+            GLib.Variant("(a{sv})", ({},)),
+            GLib.VariantType("(ay)"),
+            Gio.DBusCallFlags.NONE,
+            4000,
+            None,
+            lambda conn, res: self._on_read_done(conn, res, callback),
+        )
+
+    def _on_read_done(self, conn: Gio.DBusConnection, res: Gio.AsyncResult, callback: Callable[[bytes], None]) -> None:
+        try:
+            raw = bytes(conn.call_finish(res).unpack()[0])
+            callback(raw)
+        except GLib.Error:
+            pass
+
+    def _on_version_read(self, raw: bytes) -> None:
+        ver = decode_version(raw)
+        if ver:
+            self.state.firmware = ver
+            self._emit_state()
+
+    def _on_battery_read(self, raw: bytes) -> None:
+        bat = parse_battery_payload(raw)
+        if bat.has_any:
+            self.state.battery = bat
+            self._emit_state()
+
+    def enqueue_write(self, payload: bytes) -> None:
+        if not self.state.ble_connected or CHAR_CMD not in self.chars:
+            return
+        self._write_queue.append(payload)
+        if not self._writing:
+            self._pump_writes()
+
+    def _pump_writes(self) -> None:
+        if self._closing or not self._write_queue or not self.state.ble_connected:
+            self._writing = False
+            return
+        entry = self.chars.get(CHAR_CMD)
+        if not entry:
+            self._write_queue.clear()
+            self._writing = False
+            return
+
+        self._writing = True
+        payload = self._write_queue.popleft()
+        c_path, flags = entry
+        write_type = "request" if "write" in flags else "command"
+        self.bus.call(
+            BLUEZ_SERVICE,
+            c_path,
+            GATT_CHAR_IFACE,
+            "WriteValue",
+            GLib.Variant("(aya{sv})", (list(payload), {"type": GLib.Variant("s", write_type)})),
+            None,
+            Gio.DBusCallFlags.NONE,
+            4000,
+            None,
+            self._on_write_done,
+        )
+
+    def _on_write_done(self, conn: Gio.DBusConnection, res: Gio.AsyncResult) -> None:
+        try:
+            conn.call_finish(res)
+        except GLib.Error as exc:
+            self.state.ble_note = f"Write error: {exc.message}"
+            self._emit_state()
+        if self._closing:
+            self._writing = False
+            return
+        if self._write_queue:
+            GLib.timeout_add(120, self._schedule_next_write)
+        else:
+            self._writing = False
+
+    def _schedule_next_write(self) -> bool:
+        self._pump_writes()
+        return False
+
+    def set_anc(self, mode: str, level: int | None = None) -> None:
+        self.enqueue_write(encode_anc(mode, level))
+        GLib.timeout_add(250, self._query_anc_after_write)
+
+    def _query_anc_after_write(self) -> bool:
+        self.enqueue_write(encode_request(CMD_ANC_LEGACY))
+        return False
+
+    def toggle_game_mode(self) -> None:
+        target = not bool(self.state.game_mode)
+        self.enqueue_write(encode_game_mode(target))
+        GLib.timeout_add(250, self._query_game_after_write)
+
+    def _query_game_after_write(self) -> bool:
+        self.enqueue_write(encode_request(CMD_GAME_MODE))
+        return False
+
+    def _on_battery_poll(self) -> bool:
+        if self.state.ble_connected:
+            self._read_char_async(CHAR_BATTERY, self._on_battery_read)
+        return not self._closing
+
+    def _teardown_ble(self, disconnect_ble: bool = False) -> None:
+        for c_path in list(self.notify_paths):
+            try:
+                self.bus.call_sync(
+                    BLUEZ_SERVICE,
+                    c_path,
+                    GATT_CHAR_IFACE,
+                    "StopNotify",
+                    None,
+                    None,
+                    Gio.DBusCallFlags.NONE,
+                    1500,
+                    None,
+                )
+            except GLib.Error:
+                pass
+        self.notify_paths.clear()
+        self.chars.clear()
+        self._write_queue.clear()
+        self._writing = False
+
+        if disconnect_ble and self.ble_path and self.ble_path != self.classic_path:
+            try:
+                self.bus.call_sync(
+                    BLUEZ_SERVICE,
+                    self.ble_path,
+                    DEVICE_IFACE,
+                    "Disconnect",
+                    None,
+                    None,
+                    Gio.DBusCallFlags.NONE,
+                    2000,
+                    None,
+                )
+            except GLib.Error:
+                pass
+
+        self.state.ble_connected = False
+        self.state.ble_busy = False
+
+    def _handle_char_value(self, char_path: str, raw: bytes) -> None:
+        bat_path = self.chars.get(CHAR_BATTERY, (None, []))[0]
+        if char_path == bat_path:
+            self._on_battery_read(raw)
+            return
+
+        changed = False
+        for cmd_id, params in decode_frame(raw):
+            if cmd_id == CMD_GAME_MODE:
+                val = decode_game_mode(params)
+                if val is not None:
+                    self.state.game_mode = val
+                    changed = True
+            elif cmd_id == CMD_ANC_LEGACY:
+                anc = decode_anc_legacy(params)
+                if anc is not None:
+                    self.state.anc = anc
+                    changed = True
+            elif cmd_id == CMD_ANC_SETTING:
+                anc = decode_anc_setting(params)
+                if anc is not None:
+                    self.state.anc = anc
+                    changed = True
+            elif cmd_id == CMD_BATTERY:
+                bat = parse_battery_payload(params)
+                if bat.has_any:
+                    self.state.battery = bat
+                    changed = True
+            elif cmd_id == CMD_VERSION:
+                ver = decode_version(params)
+                if ver:
+                    self.state.firmware = ver
+                    changed = True
+        if changed:
+            self._emit_state()
+
+    def _on_interfaces_added(self, conn, sender, obj_path, iface, signal_name, params) -> None:
+        if self._closing or not self._scanning:
+            return
+        added_path, ifaces = params.unpack()
+        dev = ifaces.get(DEVICE_IFACE)
+        if dev:
+            self._check_advert(added_path, dev)
+
+    def _on_props_changed(self, conn, sender, obj_path, iface, signal_name, params) -> None:
+        if self._closing:
+            return
+        prop_iface, changed, _invalidated = params.unpack()
+
+        if prop_iface == GATT_CHAR_IFACE and "Value" in changed:
+            if any(c_path == obj_path for c_path, _ in self.chars.values()):
+                self._handle_char_value(obj_path, bytes(changed["Value"]))
+            return
+
+        if prop_iface == BATTERY_IFACE and obj_path == self.classic_path and "Percentage" in changed:
+            self.state.hfp_battery = int(changed["Percentage"])
+            self._emit_state()
+            return
+
+        if prop_iface != DEVICE_IFACE:
+            return
+
+        if self._scanning and "ManufacturerData" in changed:
+            try:
+                all_props = self.bus.call_sync(
+                    BLUEZ_SERVICE,
+                    obj_path,
+                    PROPS_IFACE,
+                    "GetAll",
+                    GLib.Variant("(s)", (DEVICE_IFACE,)),
+                    GLib.VariantType("(a{sv})"),
+                    Gio.DBusCallFlags.NONE,
+                    2000,
+                    None,
+                ).unpack()[0]
+                if self._check_advert(obj_path, all_props):
+                    return
+            except GLib.Error:
+                pass
+
+        if obj_path == self.classic_path and "Connected" in changed:
+            now_conn = bool(changed["Connected"])
+            was_conn = self.state.classic_connected
+            self.state.classic_connected = now_conn
+            if not now_conn:
+                self.state.hfp_battery = None
+                self._emit_state()
+            elif not was_conn and not self.state.ble_connected and not self.state.ble_busy:
+                self._emit_state()
+                if self._attach_timer_id is not None:
+                    GLib.source_remove(self._attach_timer_id)
+                self._attach_timer_id = GLib.timeout_add(1500, self._delayed_attach)
+            else:
+                self._emit_state()
+
+        if obj_path == self.ble_path:
+            if changed.get("ServicesResolved") is True and not self.state.ble_connected:
+                self._setup_gatt()
+            elif changed.get("Connected") is False and (self.state.ble_connected or self.state.ble_busy):
+                self._teardown_ble(disconnect_ble=False)
+                self.state.ble_note = "BLE disconnected"
+                self._emit_state()
+
+    def _delayed_attach(self) -> bool:
+        self._attach_timer_id = None
+        if self.state.classic_connected and not self.state.ble_connected and not self.state.ble_busy:
+            self.attach_ble()
+        return False
+
+
+class QcyTrayApp:
+    """Coordinates Session D-Bus tray exports and System D-Bus BlueZ controller."""
+
+    def __init__(self) -> None:
+        self.loop = GLib.MainLoop()
+        self.menu_exporter: MenuExporter | None = None
+        self.sni_exporter: StatusNotifierExporter | None = None
+        self.controller: BluezTrayController | None = None
+        self._own_id: int = 0
+        self._stopped = False
+
+    def run(self) -> int:
+        GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGINT, self._on_signal)
+        GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGTERM, self._on_signal)
+
+        self._own_id = Gio.bus_own_name(
+            Gio.BusType.SESSION,
+            APP_BUS_NAME,
+            Gio.BusNameOwnerFlags.NONE,
+            self._on_bus_acquired,
+            None,
+            self._on_name_lost,
+        )
+        self.loop.run()
+        self.shutdown()
+        return 0
+
+    def _on_signal(self) -> bool:
+        self.quit()
+        return False
+
+    def _on_bus_acquired(self, conn: Gio.DBusConnection, name: str) -> None:
+        handlers = {
+            "set_anc": self._handle_set_anc,
+            "toggle_game": self._handle_toggle_game,
+            "reconnect": self._handle_reconnect,
+            "quit": self.quit,
+        }
+        self.menu_exporter = MenuExporter(handlers)
+        self.sni_exporter = StatusNotifierExporter(TrayState())
+        self.menu_exporter.register(conn)
+        self.sni_exporter.register(conn)
+
+        self.controller = BluezTrayController(self._on_state_changed)
+        self.controller.start()
+
+    def _on_name_lost(self, conn: Gio.DBusConnection | None, name: str) -> None:
+        if not self._stopped:
+            print(f"{APP_BUS_NAME} already running or D-Bus name lost; exiting.", file=sys.stderr)
+            self.quit()
+
+    def _on_state_changed(self, state: TrayState) -> None:
+        if self.menu_exporter is not None:
+            self.menu_exporter.update_state(state)
+        if self.sni_exporter is not None:
+            self.sni_exporter.update_state(state)
+
+    def _handle_set_anc(self, mode: str, level: int | None) -> None:
+        if self.controller is not None:
+            self.controller.set_anc(mode, level)
+
+    def _handle_toggle_game(self) -> None:
+        if self.controller is not None:
+            self.controller.toggle_game_mode()
+
+    def _handle_reconnect(self) -> None:
+        if self.controller is not None:
+            if self.controller.state.ble_connected:
+                self.controller._read_char_async(CHAR_BATTERY, self.controller._on_battery_read)
+                self.controller.enqueue_write(encode_request(CMD_ANC_LEGACY))
+                self.controller.enqueue_write(encode_request(CMD_GAME_MODE))
+            else:
+                self.controller.attach_ble()
+
+    def quit(self) -> None:
+        if self.loop.is_running():
+            self.loop.quit()
+
+    def shutdown(self) -> None:
+        if self._stopped:
+            return
+        self._stopped = True
+        if self.controller is not None:
+            self.controller.stop()
+            self.controller = None
+        if self.sni_exporter is not None:
+            self.sni_exporter.unregister()
+            self.sni_exporter = None
+        if self.menu_exporter is not None:
+            self.menu_exporter.unregister()
+            self.menu_exporter = None
+        if self._own_id:
+            Gio.bus_unown_name(self._own_id)
+            self._own_id = 0
+
+
+def main() -> int:
+    # Ensure relative imports work even when invoked from autostart or another cwd
+    os.chdir(os.path.dirname(os.path.abspath(__file__)))
+    return QcyTrayApp().run()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
