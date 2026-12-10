@@ -4,7 +4,11 @@ import unittest
 
 from qcy_proto import AncState, BatteryState
 from qcy_tray import (
+    PROPS_IFACE,
+    SNI_IFACE,
+    SNI_PATH,
     MenuExporter,
+    StatusNotifierExporter,
     TrayState,
     build_menu_tree,
     format_tooltip,
@@ -125,6 +129,133 @@ class TestQcyTray(unittest.TestCase):
                 ("quit",),
             ],
         )
+
+    def test_menu_ble_asleep_shows_wake_action(self) -> None:
+        calls: list[str] = []
+        handlers = {
+            "set_anc": lambda mode, lvl: None,
+            "toggle_game": lambda: None,
+            "reconnect": lambda: None,
+            "wake_ble": lambda: calls.append("wake_ble"),
+            "quit": lambda: None,
+        }
+        st = TrayState(classic_connected=True, hfp_battery=90, ble_connected=False)
+        exp = MenuExporter(handlers)
+        exp.update_state(st)
+
+        labels = {}
+        def walk(node):
+            lbl = node.props.get("label")
+            if lbl is not None:
+                labels[lbl.unpack()] = node.id
+            for ch in node.children:
+                walk(ch)
+
+        walk(build_menu_tree(st, handlers))
+        self.assertIn("BLE asleep — click Wake BLE or cycle case", labels)
+        self.assertIn("Wake BLE (brief audio pause)", labels)
+
+        exp.handle_event(labels["Wake BLE (brief audio pause)"], "clicked")
+        self.assertEqual(calls, ["wake_ble"])
+
+    def test_sni_emits_properties_changed(self) -> None:
+        emitted: list[tuple] = []
+
+        class FakeConn:
+            def emit_signal(self, dest, path, iface, name, params):
+                emitted.append((dest, path, iface, name, params.unpack() if params else None))
+
+        sni = StatusNotifierExporter(TrayState())
+        sni._conn = FakeConn()  # type: ignore[assignment]
+        sni.update_state(
+            TrayState(
+                classic_connected=True,
+                ble_connected=True,
+                battery=BatteryState(left=93, right=92),
+                anc=AncState(mode="anc", scene="noisy", level=3),
+                game_mode=True,
+            )
+        )
+
+        prop_signals = [e for e in emitted if e[2] == PROPS_IFACE and e[3] == "PropertiesChanged"]
+        self.assertEqual(len(prop_signals), 1)
+        _dest, path, _iface, _name, args = prop_signals[0]
+        self.assertEqual(path, SNI_PATH)
+        iface_name, changed, invalidated = args
+        self.assertEqual(iface_name, SNI_IFACE)
+        self.assertEqual(changed["XAyatanaLabel"], "92% · ANC · G")
+        self.assertEqual(invalidated, [])
+
+    def test_menu_ids_stable_across_ble_transitions(self) -> None:
+        handlers = {
+            "set_anc": lambda mode, lvl: None,
+            "toggle_game": lambda: None,
+            "reconnect": lambda: None,
+            "wake_ble": lambda: None,
+            "quit": lambda: None,
+        }
+
+        def collect_ids(state: TrayState) -> tuple[dict[str, int], dict[int, str]]:
+            by_label: dict[str, int] = {}
+            kinds: dict[int, str] = {}
+
+            def walk(node):
+                if "type" in node.props and node.props["type"].unpack() == "separator":
+                    kinds[node.id] = "separator"
+                else:
+                    kinds[node.id] = "item"
+                if "label" in node.props:
+                    by_label[node.props["label"].unpack()] = node.id
+                for ch in node.children:
+                    walk(ch)
+
+            walk(build_menu_tree(state, handlers))
+            return by_label, kinds
+
+        l_busy, k_busy = collect_ids(TrayState(classic_connected=True, ble_busy=True))
+        l_sleep, k_sleep = collect_ids(TrayState(classic_connected=True, ble_connected=False))
+        l_ready, k_ready = collect_ids(
+            TrayState(
+                classic_connected=True,
+                ble_connected=True,
+                battery=BatteryState(left=88, right=77),
+                anc=AncState(mode="anc", scene="noisy", level=3),
+            )
+        )
+
+        for label in ("ANC", "Transparency", "Off (Normal)", "ANC Scene & Level", "Game Mode", "Quit"):
+            self.assertEqual(l_busy[label], l_sleep[label])
+            self.assertEqual(l_busy[label], l_ready[label])
+
+        # Optional rows have dedicated IDs that never collide with separators or controls
+        ble_hint_id = l_busy["BLE: connecting..."]
+        wake_id = l_sleep["Wake BLE (brief audio pause)"]
+        self.assertNotIn(ble_hint_id, l_ready.values())
+        self.assertNotIn(ble_hint_id, k_ready)
+        self.assertNotIn(wake_id, l_ready.values())
+        self.assertNotIn(wake_id, k_ready)
+
+        # Shared IDs never change between separator and item
+        for shared_id in set(k_busy) & set(k_sleep) & set(k_ready):
+            self.assertEqual(k_busy[shared_id], k_sleep[shared_id])
+            self.assertEqual(k_busy[shared_id], k_ready[shared_id])
+
+    def test_menu_dirty_flag(self) -> None:
+        handlers = {
+            "set_anc": lambda mode, lvl: None,
+            "toggle_game": lambda: None,
+            "reconnect": lambda: None,
+            "wake_ble": lambda: None,
+            "quit": lambda: None,
+        }
+        exp = MenuExporter(handlers)
+        self.assertTrue(exp._dirty)
+        exp.get_layout(0, -1, [])
+        self.assertFalse(exp._dirty)
+        exp.update_state(TrayState(classic_connected=True, hfp_battery=85))
+        self.assertTrue(exp._dirty)
+        exp.get_layout(0, -1, [])
+        self.assertFalse(exp._dirty)
 
 
 if __name__ == "__main__":

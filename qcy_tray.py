@@ -316,15 +316,27 @@ def _separator(item_id: int) -> MenuNode:
     )
 
 
+ID_ROOT = 0
+ID_HEADER = 10
+ID_BATTERY = 11
+ID_BLE_STATUS = 12
+
+ID_SEP_TOP = 20
+ID_ANC = 21
+ID_TRANSPARENCY = 22
+ID_OFF = 23
+ID_SCENE_SUBMENU = 24
+
+ID_SEP_GAME = 30
+ID_GAME_MODE = 31
+
+ID_SEP_ACTIONS = 40
+ID_RECONNECT = 41
+ID_WAKE_BLE = 42
+ID_QUIT = 43
+
+
 def build_menu_tree(state: TrayState, handlers: dict[str, Callable[..., None]]) -> MenuNode:
-    next_id = 1
-
-    def alloc_id() -> int:
-        nonlocal next_id
-        val = next_id
-        next_id += 1
-        return val
-
     conn_text = "Connected" if state.classic_connected else "Disconnected"
     header_label = f"{state.classic_name or 'QCY Melobuds ANC'} — {conn_text}"
     bat_label = f"Battery: {format_battery_line(state)}"
@@ -335,16 +347,19 @@ def build_menu_tree(state: TrayState, handlers: dict[str, Callable[..., None]]) 
     anc_level = state.anc.level if state.anc else None
 
     scene_children: list[MenuNode] = []
-    for scene_key, scene_title in (
-        ("noisy", "Noisy"),
-        ("commuting", "Commuting"),
-        ("indoor", "Indoor"),
+    for scene_idx, (scene_key, scene_title) in enumerate(
+        (
+            ("noisy", "Noisy"),
+            ("commuting", "Commuting"),
+            ("indoor", "Indoor"),
+        )
     ):
+        base_id = 100 + scene_idx * 10
         for lvl in (1, 2, 3):
             is_cur = anc_mode == "anc" and anc_scene == scene_key and anc_level == lvl
             scene_children.append(
                 _item(
-                    alloc_id(),
+                    base_id + lvl,
                     f"{scene_title} · Level {lvl}",
                     enabled=ble_ready,
                     toggle_type="radio",
@@ -352,12 +367,12 @@ def build_menu_tree(state: TrayState, handlers: dict[str, Callable[..., None]]) 
                     on_click=lambda s=scene_key, l=lvl: handlers["set_anc"](s, l),
                 )
             )
-    scene_children.append(_separator(alloc_id()))
+    scene_children.append(_separator(130))
     for lvl in range(0, 7):
         is_cur = anc_mode == "transparency" and anc_level == lvl
         scene_children.append(
             _item(
-                alloc_id(),
+                140 + lvl,
                 f"Transparency · Level {lvl}",
                 enabled=ble_ready,
                 toggle_type="radio",
@@ -367,12 +382,18 @@ def build_menu_tree(state: TrayState, handlers: dict[str, Callable[..., None]]) 
         )
 
     reconnect_label = "Connecting BLE..." if state.ble_busy else ("Refresh BLE" if ble_ready else "Reconnect BLE")
-    children = [
-        _item(alloc_id(), header_label, enabled=False),
-        _item(alloc_id(), bat_label, enabled=False),
-        _separator(alloc_id()),
+    header_items: list[MenuNode] = [
+        _item(ID_HEADER, header_label, enabled=False),
+        _item(ID_BATTERY, bat_label, enabled=False),
+    ]
+    if state.classic_connected and not ble_ready:
+        ble_hint = "BLE: connecting..." if state.ble_busy else "BLE asleep — click Wake BLE or cycle case"
+        header_items.append(_item(ID_BLE_STATUS, ble_hint, enabled=False))
+
+    children = header_items + [
+        _separator(ID_SEP_TOP),
         _item(
-            alloc_id(),
+            ID_ANC,
             "ANC",
             enabled=ble_ready,
             toggle_type="radio",
@@ -380,7 +401,7 @@ def build_menu_tree(state: TrayState, handlers: dict[str, Callable[..., None]]) 
             on_click=lambda: handlers["set_anc"]("anc", None),
         ),
         _item(
-            alloc_id(),
+            ID_TRANSPARENCY,
             "Transparency",
             enabled=ble_ready,
             toggle_type="radio",
@@ -388,7 +409,7 @@ def build_menu_tree(state: TrayState, handlers: dict[str, Callable[..., None]]) 
             on_click=lambda: handlers["set_anc"]("transparency", None),
         ),
         _item(
-            alloc_id(),
+            ID_OFF,
             "Off (Normal)",
             enabled=ble_ready,
             toggle_type="radio",
@@ -396,35 +417,47 @@ def build_menu_tree(state: TrayState, handlers: dict[str, Callable[..., None]]) 
             on_click=lambda: handlers["set_anc"]("off", None),
         ),
         _item(
-            alloc_id(),
+            ID_SCENE_SUBMENU,
             "ANC Scene & Level",
             enabled=ble_ready,
             submenu=scene_children,
         ),
-        _separator(alloc_id()),
+        _separator(ID_SEP_GAME),
         _item(
-            alloc_id(),
+            ID_GAME_MODE,
             "Game Mode",
             enabled=ble_ready,
             toggle_type="checkmark",
             checked=bool(state.game_mode),
             on_click=lambda: handlers["toggle_game"](),
         ),
-        _separator(alloc_id()),
+        _separator(ID_SEP_ACTIONS),
         _item(
-            alloc_id(),
+            ID_RECONNECT,
             reconnect_label,
             enabled=not state.ble_busy,
             on_click=lambda: handlers["reconnect"](),
         ),
+        *(
+            [
+                _item(
+                    ID_WAKE_BLE,
+                    "Wake BLE (brief audio pause)",
+                    enabled=True,
+                    on_click=lambda: handlers["wake_ble"](),
+                )
+            ]
+            if state.classic_connected and not ble_ready and not state.ble_busy
+            else []
+        ),
         _item(
-            alloc_id(),
+            ID_QUIT,
             "Quit",
             enabled=True,
             on_click=lambda: handlers["quit"](),
         ),
     ]
-    return MenuNode(id=0, props={"children-display": GLib.Variant("s", "submenu")}, children=children)
+    return MenuNode(id=ID_ROOT, props={"children-display": GLib.Variant("s", "submenu")}, children=children)
 
 
 class MenuExporter:
@@ -437,6 +470,7 @@ class MenuExporter:
         self._root = MenuNode(id=0)
         self._conn: Gio.DBusConnection | None = None
         self._reg_id: int = 0
+        self._dirty = True
         self.update_state(TrayState())
 
     def _index(self, node: MenuNode) -> None:
@@ -449,6 +483,7 @@ class MenuExporter:
         self._nodes.clear()
         self._index(self._root)
         self.revision += 1
+        self._dirty = True
         if self._conn is not None:
             try:
                 self._conn.emit_signal(
@@ -478,6 +513,8 @@ class MenuExporter:
         return GLib.Variant("(ia{sv}av)", (node.id, props, children_variants))
 
     def get_layout(self, parent_id: int, depth: int, prop_names: list[str]) -> tuple[int, GLib.Variant]:
+        if parent_id == ID_ROOT:
+            self._dirty = False
         node = self._nodes.get(parent_id, self._root)
         return self.revision, self.encode_layout_node(node, depth, prop_names)
 
@@ -556,10 +593,11 @@ class MenuExporter:
             invocation.return_value(GLib.Variant("(ai)", ([],)))
             return
         if method == "AboutToShow":
-            invocation.return_value(GLib.Variant("(b)", (False,)))
+            invocation.return_value(GLib.Variant("(b)", (self._dirty,)))
             return
         if method == "AboutToShowGroup":
-            invocation.return_value(GLib.Variant("(aiai)", ([], [])))
+            updates = [ID_ROOT] if self._dirty and ID_ROOT in args[0] else []
+            invocation.return_value(GLib.Variant("(aiai)", (updates, [])))
             return
         invocation.return_dbus_error("org.freedesktop.DBus.Error.UnknownMethod", f"Unknown {method}")
 
@@ -624,6 +662,25 @@ class StatusNotifierExporter:
         if self._conn is None:
             return
         label = format_tray_label(state)
+        title, body = format_tooltip(state)
+        icon_name = self._icon_name()
+        changed = {
+            "XAyatanaLabel": GLib.Variant("s", label),
+            "ToolTip": GLib.Variant("(sa(iiay)ss)", (icon_name, [], title, body)),
+            "Title": GLib.Variant("s", title),
+            "IconName": GLib.Variant("s", icon_name),
+            "Status": GLib.Variant("s", "Active"),
+        }
+        try:
+            self._conn.emit_signal(
+                None,
+                SNI_PATH,
+                PROPS_IFACE,
+                "PropertiesChanged",
+                GLib.Variant("(sa{sv}as)", (SNI_IFACE, changed, [])),
+            )
+        except GLib.Error:
+            pass
         for sig, arg in (
             ("XAyatanaNewLabel", GLib.Variant("(ss)", (label, ""))),
             ("NewToolTip", None),
@@ -686,6 +743,7 @@ class BluezTrayController:
         self._scanning = False
         self._scan_timer_id: int | None = None
         self._attach_timer_id: int | None = None
+        self._wake_timer_id: int | None = None
         self._poll_timer_id: int | None = None
         self._closing = False
 
@@ -717,7 +775,7 @@ class BluezTrayController:
 
     def stop(self) -> None:
         self._closing = True
-        for tid_attr in ("_scan_timer_id", "_attach_timer_id", "_poll_timer_id"):
+        for tid_attr in ("_scan_timer_id", "_attach_timer_id", "_wake_timer_id", "_poll_timer_id"):
             tid = getattr(self, tid_attr)
             if tid is not None:
                 GLib.source_remove(tid)
@@ -1173,6 +1231,68 @@ class BluezTrayController:
         self.enqueue_write(encode_request(CMD_GAME_MODE))
         return False
 
+    def wake_ble_via_reconnect(self) -> None:
+        """Reconnect Classic BT when user clicks Wake BLE so the earbuds re-advertise BLE."""
+        if self._closing or not self.classic_path or self.state.ble_busy:
+            return
+        self.state.ble_busy = True
+        self.state.ble_note = "Reconnecting audio to wake BLE..."
+        self._emit_state()
+        self.bus.call(
+            BLUEZ_SERVICE,
+            self.classic_path,
+            DEVICE_IFACE,
+            "Disconnect",
+            None,
+            None,
+            Gio.DBusCallFlags.NONE,
+            5000,
+            None,
+            self._on_wake_disconnect_done,
+        )
+
+    def _on_wake_disconnect_done(self, conn: Gio.DBusConnection, res: Gio.AsyncResult) -> None:
+        try:
+            conn.call_finish(res)
+        except GLib.Error:
+            pass
+        if self._closing:
+            return
+        if self._wake_timer_id is not None:
+            GLib.source_remove(self._wake_timer_id)
+        self._wake_timer_id = GLib.timeout_add(1500, self._on_wake_reconnect_timer)
+
+    def _on_wake_reconnect_timer(self) -> bool:
+        self._wake_timer_id = None
+        if self._closing or not self.classic_path:
+            return False
+        self.bus.call(
+            BLUEZ_SERVICE,
+            self.classic_path,
+            DEVICE_IFACE,
+            "Connect",
+            None,
+            None,
+            Gio.DBusCallFlags.NONE,
+            10000,
+            None,
+            self._on_wake_connect_done,
+        )
+        return False
+
+    def _on_wake_connect_done(self, conn: Gio.DBusConnection, res: Gio.AsyncResult) -> None:
+        if self._closing:
+            return
+        try:
+            conn.call_finish(res)
+        except GLib.Error as exc:
+            self.state.ble_busy = False
+            self.state.ble_note = f"Reconnect failed: {exc.message}"
+            self._emit_state()
+            return
+        if not self.state.ble_connected and self._attach_timer_id is None:
+            self._attach_timer_id = GLib.timeout_add(1500, self._delayed_attach)
+
     def _on_battery_poll(self) -> bool:
         if self.state.ble_connected:
             self._read_char_async(CHAR_BATTERY, self._on_battery_read)
@@ -1304,6 +1424,9 @@ class BluezTrayController:
             self.state.classic_connected = now_conn
             if not now_conn:
                 self.state.hfp_battery = None
+                self.state.battery = BatteryState()
+                self.state.anc = None
+                self.state.game_mode = None
                 self._emit_state()
             elif not was_conn and not self.state.ble_connected and not self.state.ble_busy:
                 self._emit_state()
@@ -1364,6 +1487,7 @@ class QcyTrayApp:
             "set_anc": self._handle_set_anc,
             "toggle_game": self._handle_toggle_game,
             "reconnect": self._handle_reconnect,
+            "wake_ble": self._handle_wake_ble,
             "quit": self.quit,
         }
         self.menu_exporter = MenuExporter(handlers)
@@ -1401,6 +1525,10 @@ class QcyTrayApp:
                 self.controller.enqueue_write(encode_request(CMD_GAME_MODE))
             else:
                 self.controller.attach_ble()
+
+    def _handle_wake_ble(self) -> None:
+        if self.controller is not None:
+            self.controller.wake_ble_via_reconnect()
 
     def quit(self) -> None:
         if self.loop.is_running():
