@@ -13,7 +13,6 @@ from typing import Any, Callable
 
 from gi.repository import Gio, GLib
 
-from qcy_ble import load_mac_cache, mac_to_dev_path, save_mac_cache
 from qcy_proto import (
     CHAR_BATTERY,
     CHAR_CMD,
@@ -37,8 +36,11 @@ from qcy_proto import (
     encode_anc,
     encode_game_mode,
     encode_request,
+    load_mac_cache,
+    mac_to_dev_path,
     parse_advert,
     parse_battery_payload,
+    save_mac_cache,
 )
 
 APP_BUS_NAME = "io.github.guiazevedo04.QcyMelobudsTray"
@@ -469,6 +471,7 @@ class MenuExporter:
         self._nodes: dict[int, MenuNode] = {}
         self._root = MenuNode(id=0)
         self._structure: tuple = ()
+        self._last_state_key: tuple | None = None
         self._conn: Gio.DBusConnection | None = None
         self._reg_id: int = 0
         self._dirty = False
@@ -480,6 +483,20 @@ class MenuExporter:
             self._index(child)
 
     def update_state(self, state: TrayState) -> None:
+        state_key = (
+            state.classic_connected,
+            state.classic_name,
+            state.hfp_battery,
+            state.ble_connected,
+            state.ble_busy,
+            state.battery,
+            state.anc,
+            state.game_mode,
+        )
+        if state_key == self._last_state_key and self._nodes:
+            return
+        self._last_state_key = state_key
+
         old_nodes = dict(self._nodes)
         old_structure = self._structure
 
@@ -652,6 +669,7 @@ class StatusNotifierExporter:
         self._conn: Gio.DBusConnection | None = None
         self._reg_id: int = 0
         self._watch_id: int = 0
+        self._last_snapshot: tuple[str, str, str, str] | None = None
 
     def register(self, conn: Gio.DBusConnection) -> None:
         self._conn = conn
@@ -706,6 +724,10 @@ class StatusNotifierExporter:
         label = format_tray_label(state)
         title, body = format_tooltip(state)
         icon_name = self._icon_name()
+        snap = (label, title, body, icon_name)
+        if snap == self._last_snapshot:
+            return
+        self._last_snapshot = snap
         changed = {
             "XAyatanaLabel": GLib.Variant("s", label),
             "ToolTip": GLib.Variant("(sa(iiay)ss)", (icon_name, [], title, body)),
@@ -777,6 +799,7 @@ class BluezTrayController:
         self.classic_path: str | None = None
         self.ble_path: str | None = None
         self.chars: dict[str, tuple[str, list[str]]] = {}
+        self._char_paths: set[str] = set()
         self.notify_paths: list[str] = []
 
         self._sub_ids: list[int] = []
@@ -791,12 +814,15 @@ class BluezTrayController:
         self._notify_failed = False
         self._waking_ble = False
         self._auto_retry_count = 0
+        self._cached_mac_for: str | None = None
+        self._cached_mac_val: str | None = None
         self._scan_timer_id: int | None = None
         self._attach_timer_id: int | None = None
         self._wake_timer_id: int | None = None
         self._poll_timer_id: int | None = None
         self._ble_connect_timer_id: int | None = None
         self._retry_timer_id: int | None = None
+        self._write_timer_id: int | None = None
         self._closing = False
 
     def _cancel_timer(self, attr: str) -> None:
@@ -840,6 +866,7 @@ class BluezTrayController:
             "_poll_timer_id",
             "_ble_connect_timer_id",
             "_retry_timer_id",
+            "_write_timer_id",
         ):
             self._cancel_timer(tid_attr)
         if self._scanning or self._started_discovery:
@@ -906,10 +933,11 @@ class BluezTrayController:
     def _cached_ble_mac(self) -> str | None:
         if not self.state.classic_mac:
             return None
-        cached = load_mac_cache().get(self.state.classic_mac)
-        if cached and cached.get("ble_mac"):
-            return str(cached["ble_mac"]).upper()
-        return None
+        if self._cached_mac_for != self.state.classic_mac:
+            cached = load_mac_cache().get(self.state.classic_mac)
+            self._cached_mac_for = self.state.classic_mac
+            self._cached_mac_val = str(cached["ble_mac"]).upper() if cached and cached.get("ble_mac") else None
+        return self._cached_mac_val
 
     def attach_ble(self) -> None:
         if self._closing or self.state.ble_busy:
@@ -1055,6 +1083,8 @@ class BluezTrayController:
                 self.state.battery = adv.battery
             if self.state.classic_mac and ble_mac:
                 save_mac_cache(self.state.classic_mac, ble_mac, adv.vendor_id)
+                self._cached_mac_for = self.state.classic_mac
+                self._cached_mac_val = ble_mac
         self._stop_discovery()
         self._connect_ble_path(path, ble_mac, fallback_scan=False)
         return True
@@ -1218,12 +1248,15 @@ class BluezTrayController:
                 self.chars[uuid] = (path, flags)
 
         if CHAR_CMD not in self.chars or CHAR_NOTIFY not in self.chars:
+            self.chars.clear()
+            self._char_paths.clear()
             self._setting_up_gatt = False
             self.state.ble_busy = False
             self.state.ble_note = "Missing 1001/1002 characteristics"
             self._emit_state()
             self._maybe_schedule_retry()
             return
+        self._char_paths = {c_path for c_path, _ in self.chars.values()}
 
         self._pending_notifies = 0
         self._notify_failed = False
@@ -1321,13 +1354,13 @@ class BluezTrayController:
 
     def _on_version_read(self, raw: bytes) -> None:
         ver = decode_version(raw)
-        if ver:
+        if ver and ver != self.state.firmware:
             self.state.firmware = ver
             self._emit_state()
 
     def _on_battery_read(self, raw: bytes) -> None:
         bat = parse_battery_payload(raw)
-        if bat.has_any:
+        if bat.has_any and bat != self.state.battery:
             self.state.battery = bat
             self._emit_state()
 
@@ -1383,11 +1416,13 @@ class BluezTrayController:
             self._writing = False
             return
         if self._write_queue:
-            GLib.timeout_add(120, self._schedule_next_write)
+            self._cancel_timer("_write_timer_id")
+            self._write_timer_id = GLib.timeout_add(120, self._schedule_next_write)
         else:
             self._writing = False
 
     def _schedule_next_write(self) -> bool:
+        self._write_timer_id = None
         self._pump_writes()
         return False
 
@@ -1396,7 +1431,8 @@ class BluezTrayController:
         GLib.timeout_add(250, self._query_anc_after_write)
 
     def _query_anc_after_write(self) -> bool:
-        self.enqueue_write(encode_request(CMD_ANC_LEGACY))
+        if not self._closing:
+            self.enqueue_write(encode_request(CMD_ANC_LEGACY))
         return False
 
     def toggle_game_mode(self) -> None:
@@ -1405,7 +1441,8 @@ class BluezTrayController:
         GLib.timeout_add(250, self._query_game_after_write)
 
     def _query_game_after_write(self) -> bool:
-        self.enqueue_write(encode_request(CMD_GAME_MODE))
+        if not self._closing:
+            self.enqueue_write(encode_request(CMD_GAME_MODE))
         return False
 
     def wake_ble_via_reconnect(self) -> None:
@@ -1488,6 +1525,7 @@ class BluezTrayController:
 
     def _teardown_ble(self, disconnect_ble: bool = False) -> None:
         self._cancel_timer("_ble_connect_timer_id")
+        self._cancel_timer("_write_timer_id")
         for c_path in list(self.notify_paths):
             try:
                 self.bus.call_sync(
@@ -1505,6 +1543,7 @@ class BluezTrayController:
                 pass
         self.notify_paths.clear()
         self.chars.clear()
+        self._char_paths.clear()
         self._write_queue.clear()
         self._writing = False
         self._ble_connecting = False
@@ -1542,27 +1581,27 @@ class BluezTrayController:
         for cmd_id, params in decode_frame(raw):
             if cmd_id == CMD_GAME_MODE:
                 val = decode_game_mode(params)
-                if val is not None:
+                if val is not None and val != self.state.game_mode:
                     self.state.game_mode = val
                     changed = True
             elif cmd_id == CMD_ANC_LEGACY:
                 anc = decode_anc_legacy(params)
-                if anc is not None:
+                if anc is not None and anc != self.state.anc:
                     self.state.anc = anc
                     changed = True
             elif cmd_id == CMD_ANC_SETTING:
                 anc = decode_anc_setting(params)
-                if anc is not None:
+                if anc is not None and anc != self.state.anc:
                     self.state.anc = anc
                     changed = True
             elif cmd_id == CMD_BATTERY:
                 bat = parse_battery_payload(params)
-                if bat.has_any:
+                if bat.has_any and bat != self.state.battery:
                     self.state.battery = bat
                     changed = True
             elif cmd_id == CMD_VERSION:
                 ver = decode_version(params)
-                if ver:
+                if ver and ver != self.state.firmware:
                     self.state.firmware = ver
                     changed = True
         if changed:
@@ -1618,8 +1657,10 @@ class BluezTrayController:
             return
         added_path, ifaces = params.unpack()
         if added_path == self.classic_path and BATTERY_IFACE in ifaces and "Percentage" in ifaces[BATTERY_IFACE]:
-            self.state.hfp_battery = int(ifaces[BATTERY_IFACE]["Percentage"])
-            self._emit_state()
+            pct = int(ifaces[BATTERY_IFACE]["Percentage"])
+            if pct != self.state.hfp_battery:
+                self.state.hfp_battery = pct
+                self._emit_state()
         elif self.classic_path is None and DEVICE_IFACE in ifaces:
             dev = ifaces[DEVICE_IFACE]
             name = str(dev.get("Name", "") or dev.get("Alias", ""))
@@ -1636,16 +1677,25 @@ class BluezTrayController:
     def _on_props_changed(self, conn, sender, obj_path, iface, signal_name, params) -> None:
         if self._closing:
             return
+        if (
+            not self._scanning
+            and obj_path != self.classic_path
+            and obj_path != self.ble_path
+            and obj_path not in self._char_paths
+        ):
+            return
         prop_iface, changed, _invalidated = params.unpack()
 
         if prop_iface == GATT_CHAR_IFACE and "Value" in changed:
-            if any(c_path == obj_path for c_path, _ in self.chars.values()):
+            if obj_path in self._char_paths:
                 self._handle_char_value(obj_path, bytes(changed["Value"]))
             return
 
         if prop_iface == BATTERY_IFACE and obj_path == self.classic_path and "Percentage" in changed:
-            self.state.hfp_battery = int(changed["Percentage"])
-            self._emit_state()
+            pct = int(changed["Percentage"])
+            if pct != self.state.hfp_battery:
+                self.state.hfp_battery = pct
+                self._emit_state()
             return
 
         if prop_iface != DEVICE_IFACE:

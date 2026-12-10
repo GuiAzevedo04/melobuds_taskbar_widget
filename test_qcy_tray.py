@@ -1,5 +1,7 @@
 """Unit tests for qcy_tray formatting and DBusMenu export logic."""
 
+import subprocess
+import sys
 import unittest
 
 from gi.repository import GLib
@@ -330,6 +332,64 @@ class TestQcyTray(unittest.TestCase):
         ctrl._on_interfaces_added(None, "", "/", "", "InterfacesAdded", params)
         self.assertEqual(ctrl.state.hfp_battery, 80)
         self.assertEqual(emitted, [80])
+
+    def test_exporters_skip_duplicate_updates(self) -> None:
+        emitted: list[str] = []
+
+        class FakeConn:
+            def emit_signal(self, dest, path, iface, name, params):
+                emitted.append(name)
+
+        st = TrayState(
+            classic_connected=True,
+            ble_connected=True,
+            battery=BatteryState(left=90, right=90),
+            anc=AncState(mode="off"),
+            game_mode=False,
+        )
+        sni = StatusNotifierExporter(TrayState())
+        sni._conn = FakeConn()  # type: ignore[assignment]
+        sni.update_state(st)
+        first_sni = len(emitted)
+        self.assertGreater(first_sni, 0)
+        sni.update_state(st)
+        self.assertEqual(len(emitted), first_sni)
+
+        emitted.clear()
+        handlers = {k: (lambda *a: None) for k in ("set_anc", "toggle_game", "reconnect", "wake_ble", "quit")}
+        exp = MenuExporter(handlers)
+        exp._conn = FakeConn()  # type: ignore[assignment]
+        exp.update_state(st)
+        rev_after_first = exp.revision
+        first_menu = len(emitted)
+        self.assertGreater(first_menu, 0)
+        exp.update_state(st)
+        self.assertEqual(exp.revision, rev_after_first)
+        self.assertEqual(len(emitted), first_menu)
+
+    def test_props_changed_skips_unrelated_path_before_unpack(self) -> None:
+        ctrl = object.__new__(BluezTrayController)
+        ctrl._closing = False
+        ctrl._scanning = False
+        ctrl.classic_path = "/org/bluez/hci0/dev_1C_52_16_B4_E0_4E"
+        ctrl.ble_path = "/org/bluez/hci0/dev_DC_52_16_B4_E0_4F"
+        ctrl._char_paths = set()
+
+        class ExplodingParams:
+            def unpack(self):
+                raise AssertionError("unpack() should not be called for unrelated BlueZ paths")
+
+        ctrl._on_props_changed(None, "", "/org/bluez/hci0/dev_AA_BB_CC_DD_EE_FF", "", "PropertiesChanged", ExplodingParams())
+
+    def test_qcy_tray_does_not_import_dbus_python(self) -> None:
+        proc = subprocess.run(
+            [sys.executable, "-c", "import qcy_tray, sys; assert 'dbus' not in sys.modules"],
+            cwd="/home/zetta/bluetooth-app",
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(proc.returncode, 0, msg=proc.stderr)
 
 
 if __name__ == "__main__":
