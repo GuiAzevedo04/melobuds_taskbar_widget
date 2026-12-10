@@ -2,7 +2,13 @@
 
 from __future__ import annotations
 
+import json
+import os
+import time
 from dataclasses import dataclass
+from pathlib import Path
+
+DEFAULT_CACHE_PATH = Path.home() / ".cache" / "qcy-ctl" / "ble_mac.json"
 
 QCY_COMPANY_ID = 0x521C
 QCY_ALT_COMPANY_IDS = (0x521C, 0x522C)
@@ -260,3 +266,32 @@ def decode_version(data: bytes) -> str:
         right = f"{data[3]}.{data[4]}.{data[5]}"
         return left if left == right else f"L {left} / R {right}"
     return ".".join(str(b) for b in data)
+
+
+def mac_to_dev_path(mac: str, adapter_path: str = "/org/bluez/hci0") -> str:
+    return f"{adapter_path}/dev_{mac.strip().upper().replace(':', '_')}"
+
+
+def load_mac_cache(cache_path: Path = DEFAULT_CACHE_PATH) -> dict[str, dict]:
+    try:
+        return json.loads(cache_path.read_text(encoding="utf-8"))
+    except (FileNotFoundError, json.JSONDecodeError, OSError):
+        return {}
+
+
+def save_mac_cache(
+    classic_mac: str,
+    ble_mac: str,
+    vendor_id: int | None = None,
+    cache_path: Path = DEFAULT_CACHE_PATH,
+) -> None:
+    data = load_mac_cache(cache_path)
+    data[classic_mac.upper()] = {
+        "ble_mac": ble_mac.upper(),
+        "vendor_id": vendor_id,
+        "updated_at": int(time.time()),
+    }
+    cache_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = cache_path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    os.replace(tmp, cache_path)

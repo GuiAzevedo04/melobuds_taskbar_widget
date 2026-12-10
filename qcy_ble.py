@@ -2,11 +2,7 @@
 
 from __future__ import annotations
 
-import json
-import os
-import time
 from dataclasses import dataclass, field
-from pathlib import Path
 
 import dbus
 from dbus.mainloop.glib import DBusGMainLoop
@@ -22,6 +18,7 @@ from qcy_proto import (
     CMD_BATTERY,
     CMD_GAME_MODE,
     CMD_VERSION,
+    DEFAULT_CACHE_PATH,
     QCY_ALT_COMPANY_IDS,
     SERVICE_MAIN,
     AncState,
@@ -35,8 +32,11 @@ from qcy_proto import (
     encode_anc,
     encode_game_mode,
     encode_request,
+    load_mac_cache,
+    mac_to_dev_path,
     parse_advert,
     parse_battery_payload,
+    save_mac_cache,
 )
 
 BLUEZ_SERVICE = "org.bluez"
@@ -48,8 +48,6 @@ DEVICE_IFACE = "org.bluez.Device1"
 BATTERY_IFACE = "org.bluez.Battery1"
 GATT_SERVICE_IFACE = "org.bluez.GattService1"
 GATT_CHAR_IFACE = "org.bluez.GattCharacteristic1"
-
-DEFAULT_CACHE_PATH = Path.home() / ".cache" / "qcy-ctl" / "ble_mac.json"
 
 
 class QcyBleError(RuntimeError):
@@ -104,10 +102,6 @@ def _managed_objects(bus: dbus.SystemBus) -> dict:
     return om.GetManagedObjects()
 
 
-def mac_to_dev_path(mac: str, adapter_path: str = ADAPTER_PATH) -> str:
-    return f"{adapter_path}/dev_{mac.strip().upper().replace(':', '_')}"
-
-
 def find_classic_device(
     target_mac: str | None = None, name_hint: str = "QCY Melobuds ANC"
 ) -> ClassicInfo | None:
@@ -141,31 +135,6 @@ def find_classic_device(
         return None
     candidates.sort(key=lambda c: (c.connected, c.battery_percent is not None), reverse=True)
     return candidates[0]
-
-
-def load_mac_cache(cache_path: Path = DEFAULT_CACHE_PATH) -> dict[str, dict]:
-    try:
-        return json.loads(cache_path.read_text(encoding="utf-8"))
-    except (FileNotFoundError, json.JSONDecodeError, OSError):
-        return {}
-
-
-def save_mac_cache(
-    classic_mac: str,
-    ble_mac: str,
-    vendor_id: int | None = None,
-    cache_path: Path = DEFAULT_CACHE_PATH,
-) -> None:
-    data = load_mac_cache(cache_path)
-    data[classic_mac.upper()] = {
-        "ble_mac": ble_mac.upper(),
-        "vendor_id": vendor_id,
-        "updated_at": int(time.time()),
-    }
-    cache_path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = cache_path.with_suffix(".tmp")
-    tmp.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
-    os.replace(tmp, cache_path)
 
 
 def _extract_qcy_advert(props: dict) -> QcyAdvert | None:
