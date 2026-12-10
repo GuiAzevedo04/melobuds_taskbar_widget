@@ -24,6 +24,7 @@ from melobuds.proto import (
     AncState,
     BatteryState,
     QcyAdvert,
+    adapter_path_from_device,
     decode_anc_legacy,
     decode_anc_setting,
     decode_frame,
@@ -147,13 +148,31 @@ def _extract_qcy_advert(props: dict) -> QcyAdvert | None:
     return None
 
 
+def _resolve_adapter_path(objs: dict, classic: ClassicInfo | None = None) -> str:
+    if classic and classic.path and "/dev_" in classic.path:
+        return adapter_path_from_device(classic.path, ADAPTER_PATH)
+    adapters: list[tuple[bool, bool, str]] = []
+    for path, ifaces in objs.items():
+        props = ifaces.get(ADAPTER_IFACE)
+        if props is not None:
+            spath = str(path)
+            adapters.append((bool(props.get("Powered", False)), spath == ADAPTER_PATH, spath))
+    if not adapters:
+        return ADAPTER_PATH
+    adapters.sort(key=lambda item: (item[0], item[1]), reverse=True)
+    return adapters[0][2]
+
+
 def scan_adverts(
     timeout: float = 8.0,
     classic_mac: str | None = None,
-    adapter_path: str = ADAPTER_PATH,
+    adapter_path: str | None = None,
 ) -> list[ScannedAdvert]:
     """Scan BLE advertisements for QCY 0x521C/0x522C manufacturer packets."""
     bus = _get_bus()
+    objs = _managed_objects(bus)
+    if adapter_path is None:
+        adapter_path = _resolve_adapter_path(objs)
     adapter = dbus.Interface(bus.get_object(BLUEZ_SERVICE, adapter_path), ADAPTER_IFACE)
 
     found: dict[str, ScannedAdvert] = {}
@@ -176,7 +195,7 @@ def scan_adverts(
         if target_mac and adv.matches_mac(target_mac) and adv.has_battery and loop.is_running():
             loop.quit()
 
-    for path, ifaces in _managed_objects(bus).items():
+    for path, ifaces in objs.items():
         dev = ifaces.get(DEVICE_IFACE)
         if dev and str(path).startswith(adapter_path + "/"):
             record(str(path), dev)
@@ -517,18 +536,19 @@ def resolve_ble_target(
     bus = _get_bus()
     objs = _managed_objects(bus)
     classic_mac = (target_mac or (classic.mac if classic else "")).upper() or None
+    adapter_path = _resolve_adapter_path(objs, classic)
 
     # 1. Check local BLE MAC cache if that device object currently exists in BlueZ
     if classic_mac:
         cached = load_mac_cache().get(classic_mac)
         if cached and cached.get("ble_mac"):
             c_ble_mac = str(cached["ble_mac"]).upper()
-            c_ble_path = mac_to_dev_path(c_ble_mac)
+            c_ble_path = mac_to_dev_path(c_ble_mac, adapter_path=adapter_path)
             if c_ble_path in objs:
                 return c_ble_path, c_ble_mac, None, "from cached BLE address"
 
     # 2. Scan BLE advertisements for 0x521C matching our classic MAC
-    adverts = scan_adverts(timeout=scan_timeout, classic_mac=classic_mac)
+    adverts = scan_adverts(timeout=scan_timeout, classic_mac=classic_mac, adapter_path=adapter_path)
     matched = [a for a in adverts if classic_mac and a.advert.matches_mac(classic_mac)]
     if not matched and not classic_mac:
         matched = adverts

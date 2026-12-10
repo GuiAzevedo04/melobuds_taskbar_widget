@@ -2,14 +2,18 @@
 
 import subprocess
 import sys
+import tempfile
 import unittest
+from pathlib import Path
 
 from gi.repository import GLib
 
 from melobuds.proto import AncState, BatteryState
 from melobuds.tray import (
+    ADAPTER_IFACE,
     BATTERY_IFACE,
     DBUSMENU_IFACE,
+    DEVICE_IFACE,
     ID_BATTERY,
     ID_BLE_STATUS,
     ID_WAKE_BLE,
@@ -25,6 +29,7 @@ from melobuds.tray import (
     build_menu_tree,
     format_tooltip,
     format_tray_label,
+    install_autostart,
 )
 
 
@@ -317,7 +322,7 @@ class TestQcyTray(unittest.TestCase):
         ctrl = object.__new__(BluezTrayController)
         ctrl._closing = False
         ctrl._scanning = False
-        ctrl.classic_path = "/org/bluez/hci0/dev_1C_52_16_B4_E0_4E"
+        ctrl.classic_path = "/org/bluez/hci0/dev_AA_BB_CC_11_22_33"
         ctrl.state = TrayState(classic_connected=True)
         emitted: list[int | None] = []
         ctrl._emit_state = lambda: emitted.append(ctrl.state.hfp_battery)  # type: ignore[method-assign]
@@ -325,7 +330,7 @@ class TestQcyTray(unittest.TestCase):
         params = GLib.Variant(
             "(oa{sa{sv}})",
             (
-                "/org/bluez/hci0/dev_1C_52_16_B4_E0_4E",
+                "/org/bluez/hci0/dev_AA_BB_CC_11_22_33",
                 {BATTERY_IFACE: {"Percentage": GLib.Variant("y", 80)}},
             ),
         )
@@ -371,8 +376,8 @@ class TestQcyTray(unittest.TestCase):
         ctrl = object.__new__(BluezTrayController)
         ctrl._closing = False
         ctrl._scanning = False
-        ctrl.classic_path = "/org/bluez/hci0/dev_1C_52_16_B4_E0_4E"
-        ctrl.ble_path = "/org/bluez/hci0/dev_DC_52_16_B4_E0_4F"
+        ctrl.classic_path = "/org/bluez/hci0/dev_AA_BB_CC_11_22_33"
+        ctrl.ble_path = "/org/bluez/hci0/dev_AA_BB_CC_11_22_34"
         ctrl._char_paths = set()
 
         class ExplodingParams:
@@ -382,14 +387,44 @@ class TestQcyTray(unittest.TestCase):
         ctrl._on_props_changed(None, "", "/org/bluez/hci0/dev_AA_BB_CC_DD_EE_FF", "", "PropertiesChanged", ExplodingParams())
 
     def test_qcy_tray_does_not_import_dbus_python(self) -> None:
+        repo_root = str(Path(__file__).resolve().parent.parent)
         proc = subprocess.run(
             [sys.executable, "-c", "import melobuds.tray, sys; assert 'dbus' not in sys.modules"],
-            cwd="/home/zetta/bluetooth-app",
+            cwd=repo_root,
             check=False,
             capture_output=True,
             text=True,
         )
         self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+
+    def test_install_autostart_writes_generic_desktop_entry(self) -> None:
+        repo_root = Path(__file__).resolve().parent.parent
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = install_autostart(Path(tmp))
+            self.assertEqual(dest, Path(tmp) / "qcy-tray.desktop")
+            text = dest.read_text(encoding="utf-8")
+            self.assertIn(f"Path={repo_root}\n", text)
+            self.assertIn(f"PYTHONPATH={repo_root}", text)
+            self.assertIn(f"{sys.executable} -m melobuds.tray --replace", text)
+
+    def test_update_classic_derives_adapter_path(self) -> None:
+        ctrl = object.__new__(BluezTrayController)
+        ctrl.state = TrayState()
+        ctrl.classic_path = None
+        objs = {
+            "/org/bluez/hci1": {ADAPTER_IFACE: {"Powered": True}},
+            "/org/bluez/hci1/dev_AA_BB_CC_11_22_33": {
+                DEVICE_IFACE: {
+                    "Address": "AA:BB:CC:11:22:33",
+                    "Name": "QCY Melobuds ANC",
+                    "Paired": True,
+                    "Connected": True,
+                }
+            },
+        }
+        ctrl._update_classic_from_objects(objs)
+        self.assertEqual(ctrl.adapter_path, "/org/bluez/hci1")
+        self.assertEqual(ctrl.classic_path, "/org/bluez/hci1/dev_AA_BB_CC_11_22_33")
 
 
 if __name__ == "__main__":

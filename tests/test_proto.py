@@ -7,6 +7,7 @@ from melobuds.proto import (
     CMD_BATTERY,
     CMD_GAME_MODE,
     CMD_REQUEST,
+    adapter_path_from_device,
     decode_anc_legacy,
     decode_anc_setting,
     decode_battery_byte,
@@ -51,18 +52,18 @@ class TestQcyProto(unittest.TestCase):
         self.assertTrue(adv.matches_mac("84:ac:60:a8:24:05"))
 
     def test_parse_advert_synthetic_ht05(self) -> None:
-        # vendorId 19777 = 0x4D41, control MAC 1C:52:16:B4:E0:4E -> [12]=1C [11]=52 [13]=16 [16]=B4 [15]=E0 [14]=4E
+        # vendorId 19777 = 0x4D41, control MAC AA:BB:CC:11:22:33 -> [12]=AA [11]=BB [13]=CC [16]=11 [15]=22 [14]=33
         buf = bytearray(24)
         buf[0], buf[1] = 0x4D, 0x41
         buf[5], buf[6], buf[7] = 0x5A, 0x55, 0xE4  # L=90, R=85, Case=100 charging
-        buf[11], buf[12], buf[13] = 0x52, 0x1C, 0x16
-        buf[14], buf[15], buf[16] = 0x4E, 0xE0, 0xB4
+        buf[11], buf[12], buf[13] = 0xBB, 0xAA, 0xCC
+        buf[14], buf[15], buf[16] = 0x33, 0x22, 0x11
         adv = parse_advert(bytes(buf))
         self.assertIsNotNone(adv)
         assert adv is not None
         self.assertEqual(adv.vendor_id, 19777)
-        self.assertEqual(adv.control_mac, "1C:52:16:B4:E0:4E")
-        self.assertTrue(adv.matches_mac("1C:52:16:B4:E0:4E"))
+        self.assertEqual(adv.control_mac, "AA:BB:CC:11:22:33")
+        self.assertTrue(adv.matches_mac("AA:BB:CC:11:22:33"))
         self.assertEqual(adv.battery.left, 90)
         self.assertEqual(adv.battery.right, 85)
         self.assertEqual(adv.battery.case, 100)
@@ -120,6 +121,10 @@ class TestQcyProto(unittest.TestCase):
         self.assertEqual(decode_version(bytes([2, 0, 6, 2, 0, 6])), "2.0.6")
         self.assertEqual(decode_version(bytes([1, 2, 3])), "1.2.3")
         self.assertEqual(decode_version(b"1.0.5\x00"), "1.0.5")
+
+    def test_adapter_path_from_device(self) -> None:
+        self.assertEqual(adapter_path_from_device("/org/bluez/hci1/dev_AA_BB_CC_11_22_33"), "/org/bluez/hci1")
+        self.assertEqual(adapter_path_from_device(None), "/org/bluez/hci0")
 
 
 if __name__ == "__main__":

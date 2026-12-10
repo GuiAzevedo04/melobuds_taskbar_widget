@@ -8,7 +8,11 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 
-DEFAULT_CACHE_PATH = Path.home() / ".cache" / "qcy-ctl" / "ble_mac.json"
+DEFAULT_CACHE_PATH = (
+    Path(os.environ.get("XDG_CACHE_HOME") or (Path.home() / ".cache"))
+    / "qcy-ctl"
+    / "ble_mac.json"
+)
 
 QCY_COMPANY_ID = 0x521C
 QCY_ALT_COMPANY_IDS = (0x521C, 0x522C)
@@ -270,6 +274,12 @@ def decode_version(data: bytes) -> str:
 
 def mac_to_dev_path(mac: str, adapter_path: str = "/org/bluez/hci0") -> str:
     return f"{adapter_path}/dev_{mac.strip().upper().replace(':', '_')}"
+
+
+def adapter_path_from_device(device_path: str | None, default: str = "/org/bluez/hci0") -> str:
+    if device_path and "/dev_" in device_path:
+        return device_path.rsplit("/dev_", 1)[0]
+    return default
 
 
 def load_mac_cache(cache_path: Path = DEFAULT_CACHE_PATH) -> dict[str, dict]:

@@ -9,6 +9,7 @@ import signal
 import sys
 from collections import deque
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Callable
 
 from gi.repository import Gio, GLib
@@ -31,6 +32,7 @@ from melobuds.proto import (
     AncState,
     BatteryState,
     QcyAdvert,
+    adapter_path_from_device,
     decode_anc_legacy,
     decode_anc_setting,
     decode_frame,
@@ -794,11 +796,14 @@ class StatusNotifierExporter:
 class BluezTrayController:
     """Maintains persistent BlueZ BLE GATT state without disturbing Classic audio."""
 
+    adapter_path: str = ADAPTER_PATH
+
     def __init__(self, on_state_changed: Callable[[TrayState], None]) -> None:
         self.bus = Gio.bus_get_sync(Gio.BusType.SYSTEM, None)
         self.on_state_changed = on_state_changed
         self.state = TrayState()
 
+        self.adapter_path = ADAPTER_PATH
         self.classic_path: str | None = None
         self.ble_path: str | None = None
         self.chars: dict[str, tuple[str, list[str]]] = {}
@@ -924,9 +929,18 @@ class BluezTrayController:
                 candidates.append((path, dev, bat_pct))
 
         if not candidates:
+            adapters: list[tuple[bool, bool, str]] = []
+            for path, ifaces in objs.items():
+                props = ifaces.get(ADAPTER_IFACE)
+                if props is not None:
+                    adapters.append((bool(props.get("Powered", False)), path == ADAPTER_PATH, path))
+            if adapters:
+                adapters.sort(key=lambda item: (item[0], item[1]), reverse=True)
+                self.adapter_path = adapters[0][2]
             return
         candidates.sort(key=lambda item: (bool(item[1].get("Connected", False)), item[2] is not None), reverse=True)
         path, dev, bat_pct = candidates[0]
+        self.adapter_path = adapter_path_from_device(path, self.adapter_path)
         self.classic_path = path
         self.state.classic_mac = str(dev.get("Address", "")).upper()
         self.state.classic_name = str(dev.get("Name", "") or dev.get("Alias", "QCY Melobuds ANC"))
@@ -968,7 +982,7 @@ class BluezTrayController:
 
         c_mac = self._cached_ble_mac()
         if c_mac:
-            c_path = mac_to_dev_path(c_mac)
+            c_path = mac_to_dev_path(c_mac, adapter_path=self.adapter_path)
             if c_path in objs:
                 self._connect_ble_path(c_path, c_mac, fallback_scan=True)
                 return
@@ -989,7 +1003,7 @@ class BluezTrayController:
         try:
             self.bus.call_sync(
                 BLUEZ_SERVICE,
-                ADAPTER_PATH,
+                self.adapter_path,
                 ADAPTER_IFACE,
                 "SetDiscoveryFilter",
                 GLib.Variant("(a{sv})", ({"Transport": GLib.Variant("s", "le"), "DuplicateData": GLib.Variant("b", True)},)),
@@ -1000,7 +1014,7 @@ class BluezTrayController:
             )
             self.bus.call_sync(
                 BLUEZ_SERVICE,
-                ADAPTER_PATH,
+                self.adapter_path,
                 ADAPTER_IFACE,
                 "StartDiscovery",
                 None,
@@ -1031,7 +1045,7 @@ class BluezTrayController:
         try:
             self.bus.call_sync(
                 BLUEZ_SERVICE,
-                ADAPTER_PATH,
+                self.adapter_path,
                 ADAPTER_IFACE,
                 "StopDiscovery",
                 None,
@@ -1062,7 +1076,7 @@ class BluezTrayController:
         return None
 
     def _check_advert(self, path: str, props: dict[str, Any], live_scan: bool = False) -> bool:
-        if not path.startswith(ADAPTER_PATH + "/"):
+        if not path.startswith(self.adapter_path + "/"):
             return False
         adv = self._extract_advert(props)
         cached_mac = self._cached_ble_mac()
@@ -1070,7 +1084,7 @@ class BluezTrayController:
         if adv is not None:
             if self.state.classic_mac and not adv.matches_mac(self.state.classic_mac):
                 return False
-        elif live_scan and cached_mac and path == mac_to_dev_path(cached_mac) and "RSSI" in props:
+        elif live_scan and cached_mac and path == mac_to_dev_path(cached_mac, adapter_path=self.adapter_path) and "RSSI" in props:
             cached_hit = True
         else:
             return False
@@ -1706,7 +1720,7 @@ class BluezTrayController:
 
         if self._scanning:
             cached_mac = self._cached_ble_mac()
-            cached_path = mac_to_dev_path(cached_mac) if cached_mac else None
+            cached_path = mac_to_dev_path(cached_mac, adapter_path=self.adapter_path) if cached_mac else None
             if "ManufacturerData" in changed or ("RSSI" in changed and cached_path == obj_path):
                 try:
                     all_props = self.bus.call_sync(
@@ -1890,10 +1904,52 @@ class QcyTrayApp:
             self._own_id = 0
 
 
+def _desktop_quote(value: str) -> str:
+    if not value or any(ch.isspace() or ch in "\"'`\\$><~|&;()*?#" for ch in value):
+        escaped = value.replace("\\", "\\\\").replace('"', '\\"')
+        return f'"{escaped}"'
+    return value
+
+
+def install_autostart(autostart_dir: Path | None = None) -> Path:
+    repo_root = Path(__file__).resolve().parent.parent
+    target_dir = autostart_dir or (
+        Path(os.environ.get("XDG_CONFIG_HOME") or (Path.home() / ".config")) / "autostart"
+    )
+    target_dir.mkdir(parents=True, exist_ok=True)
+    dest = target_dir / "qcy-tray.desktop"
+    content = (
+        "[Desktop Entry]\n"
+        "Type=Application\n"
+        "Name=QCY Melobuds Tray\n"
+        "Comment=Battery, ANC, and Game Mode tray indicator for QCY Melobuds ANC\n"
+        f"Path={repo_root}\n"
+        f"Exec=env PYTHONPATH={_desktop_quote(str(repo_root))} {_desktop_quote(sys.executable)} -m melobuds.tray --replace\n"
+        "Icon=audio-headphones-symbolic\n"
+        "Terminal=false\n"
+        "Categories=AudioVideo;Utility;\n"
+        "X-GNOME-Autostart-enabled=true\n"
+        "X-GNOME-Autostart-Delay=5\n"
+    )
+    tmp = dest.with_suffix(".tmp")
+    tmp.write_text(content, encoding="utf-8")
+    os.replace(tmp, dest)
+    return dest
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="melobuds.tray", description="QCY Melobuds ANC system tray")
     parser.add_argument("--replace", action="store_true", help="Replace an already-running tray instance")
+    parser.add_argument(
+        "--install-autostart",
+        action="store_true",
+        help="Install ~/.config/autostart/qcy-tray.desktop for this checkout and exit",
+    )
     args = parser.parse_args(argv)
+    if args.install_autostart:
+        dest = install_autostart()
+        print(f"Installed autostart entry: {dest}")
+        return 0
     os.chdir(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
     return QcyTrayApp(replace=args.replace).run()
 
