@@ -8,17 +8,22 @@ from pathlib import Path
 
 from gi.repository import GLib
 
+from melobuds.i18n import load_language, normalize_language, save_language
 from melobuds.proto import AncState, BatteryState
 from melobuds.tray import (
     ADAPTER_IFACE,
     BATTERY_IFACE,
     DBUSMENU_IFACE,
     DEVICE_IFACE,
+    ID_ABOUT,
     ID_BATTERY,
     ID_BLE_STATUS,
+    ID_REPORT_BUG,
     ID_WAKE_BLE,
+    ISSUES_URL,
     MENU_PATH,
     PROPS_IFACE,
+    REPO_URL,
     SNI_IFACE,
     SNI_PATH,
     SNI_XML,
@@ -425,6 +430,94 @@ class TestQcyTray(unittest.TestCase):
         ctrl._update_classic_from_objects(objs)
         self.assertEqual(ctrl.adapter_path, "/org/bluez/hci1")
         self.assertEqual(ctrl.classic_path, "/org/bluez/hci1/dev_AA_BB_CC_11_22_33")
+
+    def test_i18n_persistence_and_detection(self) -> None:
+        self.assertEqual(normalize_language("pt_BR.UTF-8"), "pt-BR")
+        self.assertEqual(normalize_language("en_US.UTF-8"), "en")
+        self.assertIsNone(normalize_language("fr_FR"))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = Path(tmp) / "qcy-ctl" / "config.json"
+            self.assertEqual(save_language("pt_BR", cfg), "pt-BR")
+            self.assertEqual(load_language(cfg), "pt-BR")
+            with self.assertRaises(ValueError):
+                save_language("de", cfg)
+
+    def test_pt_br_tooltip_and_menu_labels(self) -> None:
+        st = TrayState(
+            classic_connected=True,
+            classic_name="QCY Melobuds ANC",
+            ble_connected=True,
+            firmware="3.0.1",
+            battery=BatteryState(left=93, left_charging=True, right=92),
+            anc=AncState(mode="anc", scene="noisy", level=3),
+            game_mode=True,
+            lang="pt-BR",
+        )
+        title, body = format_tooltip(st)
+        self.assertEqual(title, "QCY Melobuds ANC")
+        self.assertIn("Bateria: E 93%⚡ · D 92%", body)
+        self.assertIn("ANC: ANC (Ruidoso 3)", body)
+        self.assertIn("Modo Jogo: Ativado", body)
+
+        handlers = {k: (lambda *a: None) for k in ("set_anc", "toggle_game", "reconnect", "wake_ble", "quit")}
+        labels: set[str] = set()
+
+        def walk(node):
+            lbl = node.props.get("label")
+            if lbl is not None:
+                labels.add(lbl.unpack())
+            for ch in node.children:
+                walk(ch)
+
+        walk(build_menu_tree(st, handlers))
+        for expected in ("Transparência", "Modo e Nível de ANC", "Modo Jogo", "Idioma", "Sobre", "Reportar um Bug", "Sair"):
+            self.assertIn(expected, labels)
+
+    def test_language_switch_emits_items_properties_updated_without_layout_updated(self) -> None:
+        emitted: list[tuple] = []
+
+        class FakeConn:
+            def emit_signal(self, dest, path, iface, name, params):
+                emitted.append((path, iface, name, params.unpack() if params else None))
+
+        handlers = {k: (lambda *a: None) for k in ("set_anc", "toggle_game", "reconnect", "wake_ble", "quit")}
+        exp = MenuExporter(handlers)
+        exp.get_layout(0, -1, [])
+        exp._conn = FakeConn()  # type: ignore[assignment]
+
+        exp.update_state(TrayState(lang="pt-BR"))
+        layout_sigs = [e for e in emitted if e[1] == DBUSMENU_IFACE and e[2] == "LayoutUpdated"]
+        prop_sigs = [e for e in emitted if e[1] == DBUSMENU_IFACE and e[2] == "ItemsPropertiesUpdated"]
+        self.assertEqual(layout_sigs, [])
+        self.assertEqual(len(prop_sigs), 1)
+        by_id = dict(prop_sigs[0][3][0])
+        self.assertEqual(by_id[ID_ABOUT]["label"], "Sobre")
+        self.assertEqual(by_id[ID_REPORT_BUG]["label"], "Reportar um Bug")
+
+    def test_about_and_report_bug_open_expected_urls(self) -> None:
+        calls: list[tuple[str, str]] = []
+        handlers = {
+            "set_anc": lambda mode, lvl: None,
+            "toggle_game": lambda: None,
+            "reconnect": lambda: None,
+            "wake_ble": lambda: None,
+            "set_lang": lambda code: calls.append(("lang", code)),
+            "open_url": lambda url: calls.append(("url", url)),
+            "quit": lambda: None,
+        }
+        exp = MenuExporter(handlers)
+        exp.handle_event(ID_ABOUT, "clicked")
+        exp.handle_event(ID_REPORT_BUG, "clicked")
+        exp.handle_event(201, "clicked")
+        self.assertEqual(
+            calls,
+            [
+                ("url", REPO_URL),
+                ("url", ISSUES_URL),
+                ("lang", "pt-BR"),
+            ],
+        )
 
 
 if __name__ == "__main__":

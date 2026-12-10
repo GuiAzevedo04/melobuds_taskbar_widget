@@ -17,6 +17,13 @@ from gi.repository import Gio, GLib
 if not __package__:
     sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+from melobuds.i18n import (
+    SUPPORTED_LANGUAGES,
+    load_language,
+    save_language,
+    tr,
+    translate_ble_note,
+)
 from melobuds.proto import (
     CHAR_BATTERY,
     CHAR_CMD,
@@ -49,6 +56,8 @@ from melobuds.proto import (
 )
 
 APP_BUS_NAME = "io.github.guiazevedo04.QcyMelobudsTray"
+REPO_URL = "https://github.com/GuiAzevedo04/melobuds_taskbar_widget"
+ISSUES_URL = "https://github.com/GuiAzevedo04/melobuds_taskbar_widget/issues"
 SNI_PATH = "/StatusNotifierItem"
 MENU_PATH = "/MenuBar"
 WATCHER_NAME = "org.kde.StatusNotifierWatcher"
@@ -190,6 +199,18 @@ class TrayState:
     battery: BatteryState = field(default_factory=BatteryState)
     anc: AncState | None = None
     game_mode: bool | None = None
+    lang: str = "en"
+
+
+def _on_open_url_done(_src: Any, res: Gio.AsyncResult) -> None:
+    try:
+        Gio.AppInfo.launch_default_for_uri_finish(res)
+    except GLib.Error as exc:
+        print(f"Failed to open URL: {exc.message}", file=sys.stderr)
+
+
+def open_external_url(url: str) -> None:
+    Gio.AppInfo.launch_default_for_uri_async(url, None, None, _on_open_url_done, None)
 
 
 def _fmt_bud(pct: int | None, chg: bool) -> str | None:
@@ -200,43 +221,47 @@ def _fmt_bud(pct: int | None, chg: bool) -> str | None:
 
 def format_battery_line(state: TrayState) -> str:
     b = state.battery
+    lang = state.lang
     parts: list[str] = []
     left = _fmt_bud(b.left, b.left_charging)
     right = _fmt_bud(b.right, b.right_charging)
     case = _fmt_bud(b.case, b.case_charging)
     if left:
-        parts.append(f"L {left}")
+        parts.append(f"{tr(lang, 'bud_left')} {left}")
     if right:
-        parts.append(f"R {right}")
+        parts.append(f"{tr(lang, 'bud_right')} {right}")
     if case:
-        parts.append(f"Case {case}")
+        parts.append(f"{tr(lang, 'bud_case')} {case}")
     if parts:
         return " · ".join(parts)
     if state.hfp_battery is not None:
         return f"{state.hfp_battery}% (HFP)"
-    return "n/a"
+    return tr(lang, "na")
 
 
-def format_anc_label(anc: AncState | None) -> str:
+def format_anc_label(anc: AncState | None, lang: str = "en") -> str:
     if anc is None:
-        return "Unknown"
+        return tr(lang, "unknown")
     if anc.mode == "anc":
         if anc.scene and anc.level is not None:
-            return f"ANC ({anc.scene.capitalize()} {anc.level})"
-        return "ANC"
+            scene_key = f"scene_{anc.scene}"
+            scene_label = tr(lang, scene_key) if anc.scene in ("noisy", "commuting", "indoor") else anc.scene.capitalize()
+            return f"{tr(lang, 'anc')} ({scene_label} {anc.level})"
+        return tr(lang, "anc")
     if anc.mode == "transparency":
         if anc.level is not None:
-            return f"Transparency ({anc.level})"
-        return "Transparency"
+            return f"{tr(lang, 'transparency')} ({anc.level})"
+        return tr(lang, "transparency")
     if anc.mode == "off":
-        return "Off"
-    return "Unknown"
+        return tr(lang, "off")
+    return tr(lang, "unknown")
 
 
 def format_tray_label(state: TrayState) -> str:
     if not state.classic_connected and not state.ble_connected:
         return ""
 
+    lang = state.lang
     parts: list[str] = []
     b = state.battery
     if b.left is not None and b.right is not None:
@@ -251,11 +276,11 @@ def format_tray_label(state: TrayState) -> str:
     if state.ble_connected:
         if state.anc is not None:
             if state.anc.mode == "anc":
-                parts.append("ANC")
+                parts.append(tr(lang, "anc"))
             elif state.anc.mode == "transparency":
-                parts.append("Trans")
+                parts.append(tr(lang, "transparency_short"))
             elif state.anc.mode == "off":
-                parts.append("Normal")
+                parts.append(tr(lang, "normal"))
         if state.game_mode is True:
             parts.append("G")
 
@@ -263,19 +288,30 @@ def format_tray_label(state: TrayState) -> str:
 
 
 def format_tooltip(state: TrayState) -> tuple[str, str]:
+    lang = state.lang
     title = state.classic_name or "QCY Melobuds ANC"
     if not state.classic_connected and not state.ble_connected:
-        return title, "Disconnected"
+        return title, tr(lang, "disconnected")
 
-    lines = [f"Battery: {format_battery_line(state)}"]
+    lines = [f"{tr(lang, 'battery_prefix')}: {format_battery_line(state)}"]
     if state.ble_connected:
-        lines.append(f"ANC: {format_anc_label(state.anc)}")
-        gm = "On" if state.game_mode is True else "Off" if state.game_mode is False else "Unknown"
-        lines.append(f"Game Mode: {gm}")
+        lines.append(f"{tr(lang, 'anc')}: {format_anc_label(state.anc, lang=lang)}")
+        if state.game_mode is True:
+            gm = tr(lang, "on")
+        elif state.game_mode is False:
+            gm = tr(lang, "off_state")
+        else:
+            gm = tr(lang, "unknown")
+        lines.append(f"{tr(lang, 'game_mode')}: {gm}")
         if state.firmware:
             lines.append(f"FW: {state.firmware}")
     else:
-        lines.append("BLE: connecting..." if state.ble_busy else (state.ble_note or "BLE sleeping"))
+        if state.ble_busy:
+            lines.append(tr(lang, "ble_connecting"))
+        elif state.ble_note:
+            lines.append(translate_ble_note(lang, state.ble_note))
+        else:
+            lines.append(tr(lang, "ble_sleeping"))
     return title, "\n".join(lines)
 
 
@@ -346,13 +382,19 @@ ID_GAME_MODE = 31
 ID_SEP_ACTIONS = 40
 ID_RECONNECT = 41
 ID_WAKE_BLE = 42
+ID_SEP_APP = 50
+ID_LANG_SUBMENU = 51
+ID_ABOUT = 52
+ID_REPORT_BUG = 53
+ID_SEP_QUIT = 60
 ID_QUIT = 43
 
 
 def build_menu_tree(state: TrayState, handlers: dict[str, Callable[..., None]]) -> MenuNode:
-    conn_text = "Connected" if state.classic_connected else "Disconnected"
+    lang = state.lang
+    conn_text = tr(lang, "connected") if state.classic_connected else tr(lang, "disconnected")
     header_label = f"{state.classic_name or 'QCY Melobuds ANC'} — {conn_text}"
-    bat_label = f"Battery: {format_battery_line(state)}"
+    bat_label = f"{tr(lang, 'battery_prefix')}: {format_battery_line(state)}"
 
     ble_ready = state.ble_connected
     anc_mode = state.anc.mode if state.anc else None
@@ -362,9 +404,9 @@ def build_menu_tree(state: TrayState, handlers: dict[str, Callable[..., None]]) 
     scene_children: list[MenuNode] = []
     for scene_idx, (scene_key, scene_title) in enumerate(
         (
-            ("noisy", "Noisy"),
-            ("commuting", "Commuting"),
-            ("indoor", "Indoor"),
+            ("noisy", tr(lang, "scene_noisy")),
+            ("commuting", tr(lang, "scene_commuting")),
+            ("indoor", tr(lang, "scene_indoor")),
         )
     ):
         base_id = 100 + scene_idx * 10
@@ -373,7 +415,7 @@ def build_menu_tree(state: TrayState, handlers: dict[str, Callable[..., None]]) 
             scene_children.append(
                 _item(
                     base_id + lvl,
-                    f"{scene_title} · Level {lvl}",
+                    tr(lang, "scene_level_fmt", scene=scene_title, level=lvl),
                     enabled=ble_ready,
                     toggle_type="radio",
                     checked=is_cur,
@@ -386,7 +428,7 @@ def build_menu_tree(state: TrayState, handlers: dict[str, Callable[..., None]]) 
         scene_children.append(
             _item(
                 140 + lvl,
-                f"Transparency · Level {lvl}",
+                tr(lang, "transparency_level_fmt", level=lvl),
                 enabled=ble_ready,
                 toggle_type="radio",
                 checked=is_cur,
@@ -394,8 +436,26 @@ def build_menu_tree(state: TrayState, handlers: dict[str, Callable[..., None]]) 
             )
         )
 
-    reconnect_label = "Connecting BLE..." if state.ble_busy else ("Refresh BLE" if ble_ready else "Reconnect BLE")
-    ble_hint = "BLE: connecting..." if state.ble_busy else "BLE asleep — click Wake BLE or cycle case"
+    set_lang_cb = handlers.get("set_lang")
+    open_url_cb = handlers.get("open_url")
+    lang_children = [
+        _item(
+            200 + idx,
+            label,
+            enabled=True,
+            toggle_type="radio",
+            checked=(lang == code),
+            on_click=(lambda c=code, cb=set_lang_cb: cb(c) if cb else None),
+        )
+        for idx, (code, label) in enumerate(SUPPORTED_LANGUAGES)
+    ]
+
+    reconnect_label = (
+        tr(lang, "connecting_ble")
+        if state.ble_busy
+        else (tr(lang, "refresh_ble") if ble_ready else tr(lang, "reconnect_ble"))
+    )
+    ble_hint = tr(lang, "ble_connecting") if state.ble_busy else tr(lang, "ble_asleep_hint")
     show_ble_hint = state.classic_connected and not ble_ready
     show_wake_ble = state.classic_connected and not ble_ready and not state.ble_busy
 
@@ -406,7 +466,7 @@ def build_menu_tree(state: TrayState, handlers: dict[str, Callable[..., None]]) 
         _separator(ID_SEP_TOP),
         _item(
             ID_ANC,
-            "ANC",
+            tr(lang, "anc"),
             enabled=ble_ready,
             toggle_type="radio",
             checked=(anc_mode == "anc"),
@@ -414,7 +474,7 @@ def build_menu_tree(state: TrayState, handlers: dict[str, Callable[..., None]]) 
         ),
         _item(
             ID_TRANSPARENCY,
-            "Transparency",
+            tr(lang, "transparency"),
             enabled=ble_ready,
             toggle_type="radio",
             checked=(anc_mode == "transparency"),
@@ -422,7 +482,7 @@ def build_menu_tree(state: TrayState, handlers: dict[str, Callable[..., None]]) 
         ),
         _item(
             ID_OFF,
-            "Off (Normal)",
+            tr(lang, "off_normal"),
             enabled=ble_ready,
             toggle_type="radio",
             checked=(anc_mode == "off"),
@@ -430,14 +490,14 @@ def build_menu_tree(state: TrayState, handlers: dict[str, Callable[..., None]]) 
         ),
         _item(
             ID_SCENE_SUBMENU,
-            "ANC Scene & Level",
+            tr(lang, "scene_submenu"),
             enabled=ble_ready,
             submenu=scene_children,
         ),
         _separator(ID_SEP_GAME),
         _item(
             ID_GAME_MODE,
-            "Game Mode",
+            tr(lang, "game_mode"),
             enabled=ble_ready,
             toggle_type="checkmark",
             checked=bool(state.game_mode),
@@ -452,14 +512,34 @@ def build_menu_tree(state: TrayState, handlers: dict[str, Callable[..., None]]) 
         ),
         _item(
             ID_WAKE_BLE,
-            "Wake BLE (brief audio pause)",
+            tr(lang, "wake_ble"),
             enabled=True,
             visible=show_wake_ble,
             on_click=lambda: handlers["wake_ble"](),
         ),
+        _separator(ID_SEP_APP),
+        _item(
+            ID_LANG_SUBMENU,
+            tr(lang, "language"),
+            enabled=True,
+            submenu=lang_children,
+        ),
+        _item(
+            ID_ABOUT,
+            tr(lang, "about"),
+            enabled=True,
+            on_click=lambda cb=open_url_cb: cb(REPO_URL) if cb else None,
+        ),
+        _item(
+            ID_REPORT_BUG,
+            tr(lang, "report_bug"),
+            enabled=True,
+            on_click=lambda cb=open_url_cb: cb(ISSUES_URL) if cb else None,
+        ),
+        _separator(ID_SEP_QUIT),
         _item(
             ID_QUIT,
-            "Quit",
+            tr(lang, "quit"),
             enabled=True,
             on_click=lambda: handlers["quit"](),
         ),
@@ -470,7 +550,11 @@ def build_menu_tree(state: TrayState, handlers: dict[str, Callable[..., None]]) 
 class MenuExporter:
     """Exports com.canonical.dbusmenu on a Gio.DBusConnection."""
 
-    def __init__(self, handlers: dict[str, Callable[..., None]]) -> None:
+    def __init__(
+        self,
+        handlers: dict[str, Callable[..., None]],
+        initial_state: TrayState | None = None,
+    ) -> None:
         self.handlers = handlers
         self.revision = 1
         self._nodes: dict[int, MenuNode] = {}
@@ -480,7 +564,7 @@ class MenuExporter:
         self._conn: Gio.DBusConnection | None = None
         self._reg_id: int = 0
         self._dirty = False
-        self.update_state(TrayState())
+        self.update_state(initial_state or TrayState())
 
     def _index(self, node: MenuNode) -> None:
         self._nodes[node.id] = node
@@ -497,6 +581,7 @@ class MenuExporter:
             state.battery,
             state.anc,
             state.game_mode,
+            state.lang,
         )
         if state_key == self._last_state_key and self._nodes:
             return
@@ -798,10 +883,10 @@ class BluezTrayController:
 
     adapter_path: str = ADAPTER_PATH
 
-    def __init__(self, on_state_changed: Callable[[TrayState], None]) -> None:
+    def __init__(self, on_state_changed: Callable[[TrayState], None], initial_lang: str = "en") -> None:
         self.bus = Gio.bus_get_sync(Gio.BusType.SYSTEM, None)
         self.on_state_changed = on_state_changed
-        self.state = TrayState()
+        self.state = TrayState(lang=initial_lang)
 
         self.adapter_path = ADAPTER_PATH
         self.classic_path: str | None = None
@@ -1462,6 +1547,12 @@ class BluezTrayController:
             self.enqueue_write(encode_request(CMD_GAME_MODE))
         return False
 
+    def set_language(self, lang: str) -> None:
+        saved = save_language(lang)
+        if saved != self.state.lang:
+            self.state.lang = saved
+            self._emit_state()
+
     def wake_ble_via_reconnect(self) -> None:
         """Reconnect Classic BT when user clicks Wake BLE so the earbuds re-advertise BLE."""
         if self._closing or not self.classic_path or self.state.ble_busy or self._waking_ble:
@@ -1835,19 +1926,23 @@ class QcyTrayApp:
     def _on_name_acquired(self, conn: Gio.DBusConnection, name: str) -> None:
         if self.controller is not None:
             return
+        initial_lang = load_language()
+        initial_state = TrayState(lang=initial_lang)
         handlers = {
             "set_anc": self._handle_set_anc,
             "toggle_game": self._handle_toggle_game,
             "reconnect": self._handle_reconnect,
             "wake_ble": self._handle_wake_ble,
+            "set_lang": self._handle_set_lang,
+            "open_url": self._handle_open_url,
             "quit": self.quit,
         }
-        self.menu_exporter = MenuExporter(handlers)
-        self.sni_exporter = StatusNotifierExporter(TrayState())
+        self.menu_exporter = MenuExporter(handlers, initial_state=initial_state)
+        self.sni_exporter = StatusNotifierExporter(initial_state)
         self.menu_exporter.register(conn)
         self.sni_exporter.register(conn)
 
-        self.controller = BluezTrayController(self._on_state_changed)
+        self.controller = BluezTrayController(self._on_state_changed, initial_lang=initial_lang)
         self.controller.start()
 
     def _on_name_lost(self, conn: Gio.DBusConnection | None, name: str) -> None:
@@ -1881,6 +1976,13 @@ class QcyTrayApp:
     def _handle_wake_ble(self) -> None:
         if self.controller is not None:
             self.controller.wake_ble_via_reconnect()
+
+    def _handle_set_lang(self, lang: str) -> None:
+        if self.controller is not None:
+            self.controller.set_language(lang)
+
+    def _handle_open_url(self, url: str) -> None:
+        open_external_url(url)
 
     def quit(self) -> None:
         if self.loop.is_running():
