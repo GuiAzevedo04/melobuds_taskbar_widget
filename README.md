@@ -1,5 +1,7 @@
 # melobuds_taskbar_widget
 
+**English** | [Português (Brasil)](README.pt-BR.md)
+
 Lightweight, zero-dependency Linux system tray widget and CLI to monitor battery levels and control ANC / Game Mode on **QCY Melobuds ANC (HT05)** earbuds directly over BlueZ D-Bus.
 
 ## Preview
@@ -17,6 +19,7 @@ Lightweight, zero-dependency Linux system tray widget and CLI to monitor battery
 
 ```text
 melobuds/
+  i18n.py    # EN / PT-BR string tables & XDG language preference storage
   proto.py   # HT05 BLE advert & 0xA001 GATT TLV frame codec + MAC cache
   ble.py     # Short-lived BlueZ D-Bus GATT client for CLI actions
   cli.py     # Command-line interface (`python3 -m melobuds.cli`)
@@ -27,6 +30,7 @@ tests/
 assets/
   tray-indicator.png
   tray-menu.png
+README.pt-BR.md
 ```
 
 ## Tray Widget
@@ -37,11 +41,17 @@ Run directly in the background from the repo root:
 nohup /usr/bin/python3 -m melobuds.tray --replace >/dev/null 2>&1 &
 ```
 
+Install the login autostart entry (`~/.config/autostart/qcy-tray.desktop`, or `$XDG_CONFIG_HOME/autostart/qcy-tray.desktop`) pointing at your checkout:
+
+```bash
+/usr/bin/python3 -m melobuds.tray --install-autostart
+```
+
 Features:
 - Displays battery % and active ANC / Game Mode (`G`) in the taskbar (`L` / `R` in tooltip & menu).
 - Keeps a persistent BLE GATT link (auto-attaching when the earbuds connect) so toggles are instant and physical earbud taps update the tray in real time.
 - Menu controls for `ANC`, `Transparency`, `Off (Normal)`, `ANC Scene & Level` (`Noisy` / `Commuting` / `Indoor` 1–3, `Transparency` 0–6), `Game Mode`, and `Wake BLE`.
-- Login autostart entry installed at `~/.config/autostart/qcy-tray.desktop`.
+- Language selector (`English` / `Português (Brasil)`) saved in `~/.config/qcy-ctl/config.json`, plus quick links for `About` (repository) and `Report a Bug` (GitHub issues).
 
 ## CLI Usage
 
