@@ -2,11 +2,21 @@
 
 import unittest
 
+from gi.repository import GLib
+
 from qcy_proto import AncState, BatteryState
 from qcy_tray import (
+    BATTERY_IFACE,
+    DBUSMENU_IFACE,
+    ID_BATTERY,
+    ID_BLE_STATUS,
+    ID_WAKE_BLE,
+    MENU_PATH,
     PROPS_IFACE,
     SNI_IFACE,
     SNI_PATH,
+    SNI_XML,
+    BluezTrayController,
     MenuExporter,
     StatusNotifierExporter,
     TrayState,
@@ -195,26 +205,28 @@ class TestQcyTray(unittest.TestCase):
             "quit": lambda: None,
         }
 
-        def collect_ids(state: TrayState) -> tuple[dict[str, int], dict[int, str]]:
+        def collect_ids(state: TrayState) -> tuple[dict[str, int], dict[int, str], dict[int, bool]]:
             by_label: dict[str, int] = {}
             kinds: dict[int, str] = {}
+            vis: dict[int, bool] = {}
 
             def walk(node):
                 if "type" in node.props and node.props["type"].unpack() == "separator":
                     kinds[node.id] = "separator"
                 else:
                     kinds[node.id] = "item"
+                vis[node.id] = node.props["visible"].unpack() if "visible" in node.props else True
                 if "label" in node.props:
                     by_label[node.props["label"].unpack()] = node.id
                 for ch in node.children:
                     walk(ch)
 
             walk(build_menu_tree(state, handlers))
-            return by_label, kinds
+            return by_label, kinds, vis
 
-        l_busy, k_busy = collect_ids(TrayState(classic_connected=True, ble_busy=True))
-        l_sleep, k_sleep = collect_ids(TrayState(classic_connected=True, ble_connected=False))
-        l_ready, k_ready = collect_ids(
+        l_busy, k_busy, v_busy = collect_ids(TrayState(classic_connected=True, ble_busy=True))
+        l_sleep, k_sleep, v_sleep = collect_ids(TrayState(classic_connected=True, ble_connected=False))
+        l_ready, k_ready, v_ready = collect_ids(
             TrayState(
                 classic_connected=True,
                 ble_connected=True,
@@ -227,20 +239,23 @@ class TestQcyTray(unittest.TestCase):
             self.assertEqual(l_busy[label], l_sleep[label])
             self.assertEqual(l_busy[label], l_ready[label])
 
-        # Optional rows have dedicated IDs that never collide with separators or controls
-        ble_hint_id = l_busy["BLE: connecting..."]
-        wake_id = l_sleep["Wake BLE (brief audio pause)"]
-        self.assertNotIn(ble_hint_id, l_ready.values())
-        self.assertNotIn(ble_hint_id, k_ready)
-        self.assertNotIn(wake_id, l_ready.values())
-        self.assertNotIn(wake_id, k_ready)
+        # Tree structure never mutates across BLE state transitions; optional rows toggle `visible`.
+        self.assertEqual(k_busy, k_sleep)
+        self.assertEqual(k_sleep, k_ready)
+        self.assertTrue(v_busy[ID_BLE_STATUS])
+        self.assertFalse(v_busy[ID_WAKE_BLE])
+        self.assertTrue(v_sleep[ID_BLE_STATUS])
+        self.assertTrue(v_sleep[ID_WAKE_BLE])
+        self.assertFalse(v_ready[ID_BLE_STATUS])
+        self.assertFalse(v_ready[ID_WAKE_BLE])
 
-        # Shared IDs never change between separator and item
-        for shared_id in set(k_busy) & set(k_sleep) & set(k_ready):
-            self.assertEqual(k_busy[shared_id], k_sleep[shared_id])
-            self.assertEqual(k_busy[shared_id], k_ready[shared_id])
+    def test_menu_emits_items_properties_updated_without_layout_updated(self) -> None:
+        emitted: list[tuple] = []
 
-    def test_menu_dirty_flag(self) -> None:
+        class FakeConn:
+            def emit_signal(self, dest, path, iface, name, params):
+                emitted.append((path, iface, name, params.unpack() if params else None))
+
         handlers = {
             "set_anc": lambda mode, lvl: None,
             "toggle_game": lambda: None,
@@ -249,13 +264,72 @@ class TestQcyTray(unittest.TestCase):
             "quit": lambda: None,
         }
         exp = MenuExporter(handlers)
-        self.assertTrue(exp._dirty)
         exp.get_layout(0, -1, [])
         self.assertFalse(exp._dirty)
-        exp.update_state(TrayState(classic_connected=True, hfp_battery=85))
-        self.assertTrue(exp._dirty)
-        exp.get_layout(0, -1, [])
+        exp._conn = FakeConn()  # type: ignore[assignment]
+
+        exp.update_state(TrayState(classic_connected=True, hfp_battery=80))
         self.assertFalse(exp._dirty)
+
+        layout_sigs = [e for e in emitted if e[1] == DBUSMENU_IFACE and e[2] == "LayoutUpdated"]
+        prop_sigs = [e for e in emitted if e[1] == DBUSMENU_IFACE and e[2] == "ItemsPropertiesUpdated"]
+        self.assertEqual(layout_sigs, [])
+        self.assertEqual(len(prop_sigs), 1)
+        path, _iface, _name, (updated, removed) = prop_sigs[0]
+        self.assertEqual(path, MENU_PATH)
+        self.assertEqual(removed, [])
+
+        by_id = dict(updated)
+        self.assertEqual(by_id[ID_BATTERY]["label"], "Battery: 80% (HFP)")
+        self.assertTrue(by_id[ID_BLE_STATUS]["visible"])
+        self.assertTrue(by_id[ID_WAKE_BLE]["visible"])
+
+    def test_sni_omits_activate_for_instant_left_click_menu(self) -> None:
+        self.assertNotIn('<method name="Activate">', SNI_XML)
+
+    def test_wake_reconnect_delayed_attach_runs_ble_attach(self) -> None:
+        ctrl = object.__new__(BluezTrayController)
+        ctrl._closing = False
+        ctrl._waking_ble = True
+        ctrl._attach_timer_id = None
+        ctrl.state = TrayState(classic_connected=True, ble_connected=False, ble_busy=True)
+        called: list[str] = []
+        ctrl._begin_ble_attach = lambda: called.append("attach")  # type: ignore[method-assign]
+        ctrl._emit_state = lambda: called.append("emit")  # type: ignore[method-assign]
+
+        class FakeConn:
+            def call_finish(self, res):
+                return None
+
+        ctrl._on_wake_connect_done(FakeConn(), object())  # type: ignore[arg-type]
+        self.assertFalse(ctrl._waking_ble)
+        self.assertIsNotNone(ctrl._attach_timer_id)
+        GLib.source_remove(ctrl._attach_timer_id)
+        ctrl._attach_timer_id = None
+
+        ret = ctrl._delayed_attach()
+        self.assertFalse(ret)
+        self.assertEqual(called, ["attach"])
+
+    def test_interfaces_added_updates_hfp_battery_when_not_scanning(self) -> None:
+        ctrl = object.__new__(BluezTrayController)
+        ctrl._closing = False
+        ctrl._scanning = False
+        ctrl.classic_path = "/org/bluez/hci0/dev_1C_52_16_B4_E0_4E"
+        ctrl.state = TrayState(classic_connected=True)
+        emitted: list[int | None] = []
+        ctrl._emit_state = lambda: emitted.append(ctrl.state.hfp_battery)  # type: ignore[method-assign]
+
+        params = GLib.Variant(
+            "(oa{sa{sv}})",
+            (
+                "/org/bluez/hci0/dev_1C_52_16_B4_E0_4E",
+                {BATTERY_IFACE: {"Percentage": GLib.Variant("y", 80)}},
+            ),
+        )
+        ctrl._on_interfaces_added(None, "", "/", "", "InterfacesAdded", params)
+        self.assertEqual(ctrl.state.hfp_battery, 80)
+        self.assertEqual(emitted, [80])
 
 
 if __name__ == "__main__":

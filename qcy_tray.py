@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import argparse
 import os
 import signal
 import sys
@@ -63,10 +64,6 @@ SNI_XML = """
 <node>
   <interface name="org.kde.StatusNotifierItem">
     <method name="ContextMenu">
-      <arg name="x" type="i" direction="in"/>
-      <arg name="y" type="i" direction="in"/>
-    </method>
-    <method name="Activate">
       <arg name="x" type="i" direction="in"/>
       <arg name="y" type="i" direction="in"/>
     </method>
@@ -288,6 +285,7 @@ def _item(
     label: str,
     *,
     enabled: bool = True,
+    visible: bool = True,
     toggle_type: str | None = None,
     checked: bool | None = None,
     submenu: list[MenuNode] | None = None,
@@ -296,7 +294,7 @@ def _item(
     props: dict[str, GLib.Variant] = {
         "label": GLib.Variant("s", label),
         "enabled": GLib.Variant("b", enabled),
-        "visible": GLib.Variant("b", True),
+        "visible": GLib.Variant("b", visible),
     }
     if toggle_type is not None:
         props["toggle-type"] = GLib.Variant("s", toggle_type)
@@ -304,6 +302,14 @@ def _item(
     if submenu is not None:
         props["children-display"] = GLib.Variant("s", "submenu")
     return MenuNode(id=item_id, props=props, children=submenu or [], on_click=on_click)
+
+
+def _variants_equal(a: GLib.Variant, b: GLib.Variant) -> bool:
+    return a.get_type_string() == b.get_type_string() and a.equal(b)
+
+
+def _structure_signature(node: MenuNode) -> tuple:
+    return (node.id, tuple(_structure_signature(c) for c in node.children))
 
 
 def _separator(item_id: int) -> MenuNode:
@@ -382,15 +388,14 @@ def build_menu_tree(state: TrayState, handlers: dict[str, Callable[..., None]]) 
         )
 
     reconnect_label = "Connecting BLE..." if state.ble_busy else ("Refresh BLE" if ble_ready else "Reconnect BLE")
-    header_items: list[MenuNode] = [
+    ble_hint = "BLE: connecting..." if state.ble_busy else "BLE asleep — click Wake BLE or cycle case"
+    show_ble_hint = state.classic_connected and not ble_ready
+    show_wake_ble = state.classic_connected and not ble_ready and not state.ble_busy
+
+    children = [
         _item(ID_HEADER, header_label, enabled=False),
         _item(ID_BATTERY, bat_label, enabled=False),
-    ]
-    if state.classic_connected and not ble_ready:
-        ble_hint = "BLE: connecting..." if state.ble_busy else "BLE asleep — click Wake BLE or cycle case"
-        header_items.append(_item(ID_BLE_STATUS, ble_hint, enabled=False))
-
-    children = header_items + [
+        _item(ID_BLE_STATUS, ble_hint, enabled=False, visible=show_ble_hint),
         _separator(ID_SEP_TOP),
         _item(
             ID_ANC,
@@ -438,17 +443,12 @@ def build_menu_tree(state: TrayState, handlers: dict[str, Callable[..., None]]) 
             enabled=not state.ble_busy,
             on_click=lambda: handlers["reconnect"](),
         ),
-        *(
-            [
-                _item(
-                    ID_WAKE_BLE,
-                    "Wake BLE (brief audio pause)",
-                    enabled=True,
-                    on_click=lambda: handlers["wake_ble"](),
-                )
-            ]
-            if state.classic_connected and not ble_ready and not state.ble_busy
-            else []
+        _item(
+            ID_WAKE_BLE,
+            "Wake BLE (brief audio pause)",
+            enabled=True,
+            visible=show_wake_ble,
+            on_click=lambda: handlers["wake_ble"](),
         ),
         _item(
             ID_QUIT,
@@ -468,9 +468,10 @@ class MenuExporter:
         self.revision = 1
         self._nodes: dict[int, MenuNode] = {}
         self._root = MenuNode(id=0)
+        self._structure: tuple = ()
         self._conn: Gio.DBusConnection | None = None
         self._reg_id: int = 0
-        self._dirty = True
+        self._dirty = False
         self.update_state(TrayState())
 
     def _index(self, node: MenuNode) -> None:
@@ -479,22 +480,63 @@ class MenuExporter:
             self._index(child)
 
     def update_state(self, state: TrayState) -> None:
+        old_nodes = dict(self._nodes)
+        old_structure = self._structure
+
         self._root = build_menu_tree(state, self.handlers)
         self._nodes.clear()
         self._index(self._root)
-        self.revision += 1
-        self._dirty = True
+        new_structure = _structure_signature(self._root)
+        self._structure = new_structure
+
+        updated_props: list[tuple[int, dict[str, GLib.Variant]]] = []
+        removed_props: list[tuple[int, list[str]]] = []
+        if old_nodes:
+            for item_id, new_node in self._nodes.items():
+                old_node = old_nodes.get(item_id)
+                if old_node is None:
+                    continue
+                changed = {
+                    k: v
+                    for k, v in new_node.props.items()
+                    if k not in old_node.props or not _variants_equal(old_node.props[k], v)
+                }
+                if changed:
+                    updated_props.append((item_id, changed))
+                removed = [k for k in old_node.props if k not in new_node.props]
+                if removed:
+                    removed_props.append((item_id, removed))
+
+        structure_changed = new_structure != old_structure
+        if structure_changed:
+            self.revision += 1
+            self._dirty = True
+        elif updated_props or removed_props:
+            self.revision += 1
+
         if self._conn is not None:
-            try:
-                self._conn.emit_signal(
-                    None,
-                    MENU_PATH,
-                    DBUSMENU_IFACE,
-                    "LayoutUpdated",
-                    GLib.Variant("(ui)", (self.revision, 0)),
-                )
-            except GLib.Error:
-                pass
+            if structure_changed:
+                try:
+                    self._conn.emit_signal(
+                        None,
+                        MENU_PATH,
+                        DBUSMENU_IFACE,
+                        "LayoutUpdated",
+                        GLib.Variant("(ui)", (self.revision, 0)),
+                    )
+                except GLib.Error:
+                    pass
+            if updated_props or removed_props:
+                try:
+                    self._conn.emit_signal(
+                        None,
+                        MENU_PATH,
+                        DBUSMENU_IFACE,
+                        "ItemsPropertiesUpdated",
+                        GLib.Variant("(a(ia{sv})a(ias))", (updated_props, removed_props)),
+                    )
+                except GLib.Error:
+                    pass
 
     def _filter_props(self, node: MenuNode, prop_names: list[str]) -> dict[str, GLib.Variant]:
         if not prop_names:
@@ -718,7 +760,7 @@ class StatusNotifierExporter:
         return mapping.get(prop_name)
 
     def _on_method_call(self, conn, sender, path, iface, method, params, invocation):
-        if method in ("ContextMenu", "Activate", "SecondaryActivate", "XAyatanaSecondaryActivate", "Scroll"):
+        if method in ("ContextMenu", "SecondaryActivate", "XAyatanaSecondaryActivate", "Scroll"):
             invocation.return_value(None)
             return
         invocation.return_dbus_error("org.freedesktop.DBus.Error.UnknownMethod", f"Unknown {method}")
@@ -741,11 +783,27 @@ class BluezTrayController:
         self._write_queue: deque[bytes] = deque()
         self._writing = False
         self._scanning = False
+        self._started_discovery = False
+        self._ble_connecting = False
+        self._ble_fallback_scan = False
+        self._setting_up_gatt = False
+        self._pending_notifies = 0
+        self._notify_failed = False
+        self._waking_ble = False
+        self._auto_retry_count = 0
         self._scan_timer_id: int | None = None
         self._attach_timer_id: int | None = None
         self._wake_timer_id: int | None = None
         self._poll_timer_id: int | None = None
+        self._ble_connect_timer_id: int | None = None
+        self._retry_timer_id: int | None = None
         self._closing = False
+
+    def _cancel_timer(self, attr: str) -> None:
+        tid = getattr(self, attr)
+        if tid is not None:
+            GLib.source_remove(tid)
+            setattr(self, attr, None)
 
     def start(self) -> None:
         self._sub_ids.append(
@@ -775,12 +833,16 @@ class BluezTrayController:
 
     def stop(self) -> None:
         self._closing = True
-        for tid_attr in ("_scan_timer_id", "_attach_timer_id", "_wake_timer_id", "_poll_timer_id"):
-            tid = getattr(self, tid_attr)
-            if tid is not None:
-                GLib.source_remove(tid)
-                setattr(self, tid_attr, None)
-        if self._scanning:
+        for tid_attr in (
+            "_scan_timer_id",
+            "_attach_timer_id",
+            "_wake_timer_id",
+            "_poll_timer_id",
+            "_ble_connect_timer_id",
+            "_retry_timer_id",
+        ):
+            self._cancel_timer(tid_attr)
+        if self._scanning or self._started_discovery:
             self._stop_discovery()
         for sid in self._sub_ids:
             self.bus.signal_unsubscribe(sid)
@@ -841,12 +903,26 @@ class BluezTrayController:
         self.state.classic_connected = bool(dev.get("Connected", False))
         self.state.hfp_battery = bat_pct
 
+    def _cached_ble_mac(self) -> str | None:
+        if not self.state.classic_mac:
+            return None
+        cached = load_mac_cache().get(self.state.classic_mac)
+        if cached and cached.get("ble_mac"):
+            return str(cached["ble_mac"]).upper()
+        return None
+
     def attach_ble(self) -> None:
         if self._closing or self.state.ble_busy:
             return
+        self._auto_retry_count = 0
+        self._begin_ble_attach()
+
+    def _begin_ble_attach(self) -> None:
+        if self._closing or self.state.ble_connected:
+            return
+        self._cancel_timer("_retry_timer_id")
         self.state.ble_busy = True
         self.state.ble_note = None
-        self._emit_state()
 
         try:
             objs = self._get_managed_objects()
@@ -856,14 +932,15 @@ class BluezTrayController:
             self._emit_state()
             return
 
-        if self.state.classic_mac:
-            cached = load_mac_cache().get(self.state.classic_mac)
-            if cached and cached.get("ble_mac"):
-                c_mac = str(cached["ble_mac"]).upper()
-                c_path = mac_to_dev_path(c_mac)
-                if c_path in objs:
-                    self._connect_ble_path(c_path, c_mac, fallback_scan=True)
-                    return
+        self._update_classic_from_objects(objs)
+        self._emit_state()
+
+        c_mac = self._cached_ble_mac()
+        if c_mac:
+            c_path = mac_to_dev_path(c_mac)
+            if c_path in objs:
+                self._connect_ble_path(c_path, c_mac, fallback_scan=True)
+                return
 
         self._start_le_scan(objs)
 
@@ -873,9 +950,11 @@ class BluezTrayController:
         if objs is not None:
             for path, ifaces in objs.items():
                 dev = ifaces.get(DEVICE_IFACE)
-                if dev and self._check_advert(path, dev):
+                if dev and self._check_advert(path, dev, live_scan=False):
                     return
 
+        self._scanning = True
+        self._started_discovery = False
         try:
             self.bus.call_sync(
                 BLUEZ_SERVICE,
@@ -899,25 +978,25 @@ class BluezTrayController:
                 3000,
                 None,
             )
-            self._scanning = True
+            self._started_discovery = True
         except GLib.Error as exc:
             if "InProgress" not in exc.message:
+                self._scanning = False
+                self._started_discovery = False
                 self.state.ble_busy = False
                 self.state.ble_note = "BLE scan unavailable"
                 self._emit_state()
                 return
 
-        if self._scan_timer_id is not None:
-            GLib.source_remove(self._scan_timer_id)
+        self._cancel_timer("_scan_timer_id")
         self._scan_timer_id = GLib.timeout_add_seconds(8, self._on_scan_timeout)
 
     def _stop_discovery(self) -> None:
-        if self._scan_timer_id is not None:
-            GLib.source_remove(self._scan_timer_id)
-            self._scan_timer_id = None
-        if not self._scanning:
-            return
+        self._cancel_timer("_scan_timer_id")
         self._scanning = False
+        if not self._started_discovery:
+            return
+        self._started_discovery = False
         try:
             self.bus.call_sync(
                 BLUEZ_SERVICE,
@@ -951,28 +1030,39 @@ class BluezTrayController:
                 return parse_advert(bytes(mfr[cid]))
         return None
 
-    def _check_advert(self, path: str, props: dict[str, Any]) -> bool:
+    def _check_advert(self, path: str, props: dict[str, Any], live_scan: bool = False) -> bool:
         if not path.startswith(ADAPTER_PATH + "/"):
             return False
         adv = self._extract_advert(props)
-        if adv is None:
-            return False
-        if self.state.classic_mac and not adv.matches_mac(self.state.classic_mac):
+        cached_mac = self._cached_ble_mac()
+        cached_hit = False
+        if adv is not None:
+            if self.state.classic_mac and not adv.matches_mac(self.state.classic_mac):
+                return False
+        elif live_scan and cached_mac and path == mac_to_dev_path(cached_mac) and "RSSI" in props:
+            cached_hit = True
+        else:
             return False
 
         ble_mac = str(props.get("Address", "")).upper()
         if not ble_mac and "/dev_" in path:
             ble_mac = path.rsplit("/dev_", 1)[-1].replace("_", ":").upper()
+        if cached_hit and not ble_mac:
+            ble_mac = cached_mac or ""
 
-        if adv.battery.has_any:
-            self.state.battery = adv.battery
-        if self.state.classic_mac and ble_mac:
-            save_mac_cache(self.state.classic_mac, ble_mac, adv.vendor_id)
+        if adv is not None:
+            if adv.battery.has_any:
+                self.state.battery = adv.battery
+            if self.state.classic_mac and ble_mac:
+                save_mac_cache(self.state.classic_mac, ble_mac, adv.vendor_id)
         self._stop_discovery()
         self._connect_ble_path(path, ble_mac, fallback_scan=False)
         return True
 
     def _connect_ble_path(self, ble_path: str, ble_mac: str, fallback_scan: bool) -> None:
+        self._cancel_timer("_ble_connect_timer_id")
+        self._ble_connecting = False
+        self._ble_fallback_scan = fallback_scan
         self.ble_path = ble_path
         self.state.ble_mac = ble_mac
         try:
@@ -989,6 +1079,7 @@ class BluezTrayController:
             )
             props = res.unpack()[0]
         except GLib.Error:
+            self._ble_fallback_scan = False
             if fallback_scan:
                 self._start_le_scan()
             else:
@@ -998,12 +1089,15 @@ class BluezTrayController:
             return
 
         if bool(props.get("ServicesResolved", False)):
+            self._ble_fallback_scan = False
             self._setup_gatt()
             return
 
+        self._ble_connect_timer_id = GLib.timeout_add_seconds(10, self._on_ble_connect_timeout)
         if bool(props.get("Connected", False)):
             return
 
+        self._ble_connecting = True
         self.bus.call(
             BLUEZ_SERVICE,
             ble_path,
@@ -1018,17 +1112,26 @@ class BluezTrayController:
         )
 
     def _on_ble_connect_done(self, conn: Gio.DBusConnection, res: Gio.AsyncResult, fallback_scan: bool) -> None:
+        self._ble_connecting = False
         if self._closing:
             return
         try:
             conn.call_finish(res)
         except GLib.Error as exc:
+            self._cancel_timer("_ble_connect_timer_id")
+            self._ble_fallback_scan = False
             if fallback_scan:
                 self._start_le_scan()
                 return
             self.state.ble_busy = False
             self.state.ble_note = f"BLE connect failed: {exc.message}"
             self._emit_state()
+            self._maybe_schedule_retry()
+            return
+
+        if self.state.ble_connected or self._setting_up_gatt:
+            self._cancel_timer("_ble_connect_timer_id")
+            self._ble_fallback_scan = False
             return
 
         try:
@@ -1044,19 +1147,51 @@ class BluezTrayController:
                 None,
             ).unpack()[0]
             if resolved:
+                self._cancel_timer("_ble_connect_timer_id")
+                self._ble_fallback_scan = False
                 self._setup_gatt()
-        except GLib.Error:
-            pass
+        except GLib.Error as exc:
+            self._cancel_timer("_ble_connect_timer_id")
+            self._ble_fallback_scan = False
+            if fallback_scan:
+                self._start_le_scan()
+            else:
+                self.state.ble_busy = False
+                self.state.ble_note = f"BLE GATT check failed: {exc.message}"
+                self._emit_state()
+                self._maybe_schedule_retry()
+
+    def _on_ble_connect_timeout(self) -> bool:
+        self._ble_connect_timer_id = None
+        self._ble_connecting = False
+        if self._closing or self.state.ble_connected or self._setting_up_gatt:
+            self._ble_fallback_scan = False
+            return False
+        fallback = self._ble_fallback_scan
+        self._ble_fallback_scan = False
+        if fallback:
+            self._start_le_scan()
+        else:
+            self.state.ble_busy = False
+            self.state.ble_note = "BLE connect timed out"
+            self._emit_state()
+            self._maybe_schedule_retry()
+        return False
 
     def _setup_gatt(self) -> None:
-        if self._closing or not self.ble_path:
+        if self._closing or not self.ble_path or self.state.ble_connected or self._setting_up_gatt:
             return
+        self._cancel_timer("_ble_connect_timer_id")
+        self._ble_fallback_scan = False
+        self._setting_up_gatt = True
         try:
             objs = self._get_managed_objects()
         except GLib.Error as exc:
+            self._setting_up_gatt = False
             self.state.ble_busy = False
             self.state.ble_note = f"GATT error: {exc.message}"
             self._emit_state()
+            self._maybe_schedule_retry()
             return
 
         service_path = None
@@ -1067,9 +1202,11 @@ class BluezTrayController:
                 break
 
         if not service_path:
+            self._setting_up_gatt = False
             self.state.ble_busy = False
             self.state.ble_note = "QCY service 0xA001 not found"
             self._emit_state()
+            self._maybe_schedule_retry()
             return
 
         self.chars.clear()
@@ -1081,30 +1218,70 @@ class BluezTrayController:
                 self.chars[uuid] = (path, flags)
 
         if CHAR_CMD not in self.chars or CHAR_NOTIFY not in self.chars:
+            self._setting_up_gatt = False
             self.state.ble_busy = False
             self.state.ble_note = "Missing 1001/1002 characteristics"
             self._emit_state()
+            self._maybe_schedule_retry()
             return
 
+        self._pending_notifies = 0
+        self._notify_failed = False
+        notify_targets: list[tuple[str, str]] = []
         for uuid in (CHAR_NOTIFY, CHAR_BATTERY):
             entry = self.chars.get(uuid)
             if not entry:
                 continue
             c_path, flags = entry
             if "notify" in flags or "indicate" in flags:
-                self.bus.call(
-                    BLUEZ_SERVICE,
-                    c_path,
-                    GATT_CHAR_IFACE,
-                    "StartNotify",
-                    None,
-                    None,
-                    Gio.DBusCallFlags.NONE,
-                    4000,
-                    None,
-                    lambda c, r, p=c_path: self._on_notify_started(c, r, p),
-                )
+                notify_targets.append((uuid, c_path))
 
+        if not notify_targets:
+            self._finish_gatt_setup()
+            return
+
+        self._pending_notifies = len(notify_targets)
+        for uuid, c_path in notify_targets:
+            self.bus.call(
+                BLUEZ_SERVICE,
+                c_path,
+                GATT_CHAR_IFACE,
+                "StartNotify",
+                None,
+                None,
+                Gio.DBusCallFlags.NONE,
+                4000,
+                None,
+                lambda c, r, u=uuid, p=c_path: self._on_notify_started(c, r, u, p),
+            )
+
+    def _on_notify_started(self, conn: Gio.DBusConnection, res: Gio.AsyncResult, uuid: str, c_path: str) -> None:
+        if self._closing or not self._setting_up_gatt:
+            return
+        try:
+            conn.call_finish(res)
+            if c_path not in self.notify_paths:
+                self.notify_paths.append(c_path)
+        except GLib.Error as exc:
+            if uuid == CHAR_NOTIFY:
+                self._notify_failed = True
+                self.state.ble_note = f"Notify failed: {exc.message}"
+        self._pending_notifies = max(0, self._pending_notifies - 1)
+        if self._pending_notifies == 0:
+            if self._notify_failed:
+                note = self.state.ble_note or "BLE notify failed"
+                self._teardown_ble(disconnect_ble=False)
+                self.state.ble_note = note
+                self._emit_state()
+                self._maybe_schedule_retry()
+            else:
+                self._finish_gatt_setup()
+
+    def _finish_gatt_setup(self) -> None:
+        if self._closing or not self._setting_up_gatt:
+            return
+        self._setting_up_gatt = False
+        self._auto_retry_count = 0
         self.state.ble_connected = True
         self.state.ble_busy = False
         self.state.ble_note = None
@@ -1114,14 +1291,6 @@ class BluezTrayController:
         self._read_char_async(CHAR_BATTERY, self._on_battery_read)
         self.enqueue_write(encode_request(CMD_ANC_LEGACY))
         self.enqueue_write(encode_request(CMD_GAME_MODE))
-
-    def _on_notify_started(self, conn: Gio.DBusConnection, res: Gio.AsyncResult, c_path: str) -> None:
-        try:
-            conn.call_finish(res)
-            if c_path not in self.notify_paths:
-                self.notify_paths.append(c_path)
-        except GLib.Error:
-            pass
 
     def _read_char_async(self, uuid: str, callback: Callable[[bytes], None]) -> None:
         entry = self.chars.get(uuid)
@@ -1200,7 +1369,15 @@ class BluezTrayController:
         try:
             conn.call_finish(res)
         except GLib.Error as exc:
-            self.state.ble_note = f"Write error: {exc.message}"
+            msg = exc.message or ""
+            if any(tok in msg for tok in ("NotConnected", "Not Connected", "UnknownObject", "DoesNotExist")):
+                self._teardown_ble(disconnect_ble=False)
+                self.state.ble_note = "BLE disconnected"
+                self._emit_state()
+                if self.state.classic_connected and not self._waking_ble:
+                    self._maybe_schedule_retry()
+                return
+            self.state.ble_note = f"Write error: {msg}"
             self._emit_state()
         if self._closing:
             self._writing = False
@@ -1233,8 +1410,12 @@ class BluezTrayController:
 
     def wake_ble_via_reconnect(self) -> None:
         """Reconnect Classic BT when user clicks Wake BLE so the earbuds re-advertise BLE."""
-        if self._closing or not self.classic_path or self.state.ble_busy:
+        if self._closing or not self.classic_path or self.state.ble_busy or self._waking_ble:
             return
+        self._waking_ble = True
+        self._auto_retry_count = 0
+        self._cancel_timer("_attach_timer_id")
+        self._cancel_timer("_retry_timer_id")
         self.state.ble_busy = True
         self.state.ble_note = "Reconnecting audio to wake BLE..."
         self._emit_state()
@@ -1258,13 +1439,15 @@ class BluezTrayController:
             pass
         if self._closing:
             return
-        if self._wake_timer_id is not None:
-            GLib.source_remove(self._wake_timer_id)
+        self._cancel_timer("_wake_timer_id")
         self._wake_timer_id = GLib.timeout_add(1500, self._on_wake_reconnect_timer)
 
     def _on_wake_reconnect_timer(self) -> bool:
         self._wake_timer_id = None
         if self._closing or not self.classic_path:
+            self._waking_ble = False
+            self.state.ble_busy = False
+            self._emit_state()
             return False
         self.bus.call(
             BLUEZ_SERVICE,
@@ -1281,6 +1464,7 @@ class BluezTrayController:
         return False
 
     def _on_wake_connect_done(self, conn: Gio.DBusConnection, res: Gio.AsyncResult) -> None:
+        self._waking_ble = False
         if self._closing:
             return
         try:
@@ -1290,8 +1474,12 @@ class BluezTrayController:
             self.state.ble_note = f"Reconnect failed: {exc.message}"
             self._emit_state()
             return
-        if not self.state.ble_connected and self._attach_timer_id is None:
+        self._cancel_timer("_attach_timer_id")
+        if not self.state.ble_connected:
             self._attach_timer_id = GLib.timeout_add(1500, self._delayed_attach)
+        elif self.state.ble_busy:
+            self.state.ble_busy = False
+            self._emit_state()
 
     def _on_battery_poll(self) -> bool:
         if self.state.ble_connected:
@@ -1299,6 +1487,7 @@ class BluezTrayController:
         return not self._closing
 
     def _teardown_ble(self, disconnect_ble: bool = False) -> None:
+        self._cancel_timer("_ble_connect_timer_id")
         for c_path in list(self.notify_paths):
             try:
                 self.bus.call_sync(
@@ -1318,6 +1507,11 @@ class BluezTrayController:
         self.chars.clear()
         self._write_queue.clear()
         self._writing = False
+        self._ble_connecting = False
+        self._ble_fallback_scan = False
+        self._setting_up_gatt = False
+        self._pending_notifies = 0
+        self._notify_failed = False
 
         if disconnect_ble and self.ble_path and self.ble_path != self.classic_path:
             try:
@@ -1374,13 +1568,70 @@ class BluezTrayController:
         if changed:
             self._emit_state()
 
+    def _maybe_schedule_retry(self) -> None:
+        if (
+            self._closing
+            or not self.state.classic_connected
+            or self.state.ble_connected
+            or self.state.ble_busy
+            or self._waking_ble
+            or self._retry_timer_id is not None
+            or self._auto_retry_count >= 2
+        ):
+            return
+        self._auto_retry_count += 1
+        self._retry_timer_id = GLib.timeout_add_seconds(4, self._on_retry_timer)
+
+    def _on_retry_timer(self) -> bool:
+        self._retry_timer_id = None
+        if (
+            not self._closing
+            and self.state.classic_connected
+            and not self.state.ble_connected
+            and not self.state.ble_busy
+            and not self._waking_ble
+        ):
+            self._begin_ble_attach()
+        return False
+
+    def _read_classic_hfp_battery(self) -> int | None:
+        if not self.classic_path:
+            return None
+        try:
+            res = self.bus.call_sync(
+                BLUEZ_SERVICE,
+                self.classic_path,
+                PROPS_IFACE,
+                "Get",
+                GLib.Variant("(ss)", (BATTERY_IFACE, "Percentage")),
+                GLib.VariantType("(v)"),
+                Gio.DBusCallFlags.NONE,
+                2000,
+                None,
+            )
+            return int(res.unpack()[0])
+        except GLib.Error:
+            return None
+
     def _on_interfaces_added(self, conn, sender, obj_path, iface, signal_name, params) -> None:
-        if self._closing or not self._scanning:
+        if self._closing:
             return
         added_path, ifaces = params.unpack()
+        if added_path == self.classic_path and BATTERY_IFACE in ifaces and "Percentage" in ifaces[BATTERY_IFACE]:
+            self.state.hfp_battery = int(ifaces[BATTERY_IFACE]["Percentage"])
+            self._emit_state()
+        elif self.classic_path is None and DEVICE_IFACE in ifaces:
+            dev = ifaces[DEVICE_IFACE]
+            name = str(dev.get("Name", "") or dev.get("Alias", ""))
+            if bool(dev.get("Paired", False)) and "melobuds anc" in name.lower():
+                self.refresh_all()
+                return
+
+        if not self._scanning:
+            return
         dev = ifaces.get(DEVICE_IFACE)
         if dev:
-            self._check_advert(added_path, dev)
+            self._check_advert(added_path, dev, live_scan=True)
 
     def _on_props_changed(self, conn, sender, obj_path, iface, signal_name, params) -> None:
         if self._closing:
@@ -1400,23 +1651,26 @@ class BluezTrayController:
         if prop_iface != DEVICE_IFACE:
             return
 
-        if self._scanning and "ManufacturerData" in changed:
-            try:
-                all_props = self.bus.call_sync(
-                    BLUEZ_SERVICE,
-                    obj_path,
-                    PROPS_IFACE,
-                    "GetAll",
-                    GLib.Variant("(s)", (DEVICE_IFACE,)),
-                    GLib.VariantType("(a{sv})"),
-                    Gio.DBusCallFlags.NONE,
-                    2000,
-                    None,
-                ).unpack()[0]
-                if self._check_advert(obj_path, all_props):
-                    return
-            except GLib.Error:
-                pass
+        if self._scanning:
+            cached_mac = self._cached_ble_mac()
+            cached_path = mac_to_dev_path(cached_mac) if cached_mac else None
+            if "ManufacturerData" in changed or ("RSSI" in changed and cached_path == obj_path):
+                try:
+                    all_props = self.bus.call_sync(
+                        BLUEZ_SERVICE,
+                        obj_path,
+                        PROPS_IFACE,
+                        "GetAll",
+                        GLib.Variant("(s)", (DEVICE_IFACE,)),
+                        GLib.VariantType("(a{sv})"),
+                        Gio.DBusCallFlags.NONE,
+                        2000,
+                        None,
+                    ).unpack()[0]
+                    if self._check_advert(obj_path, all_props, live_scan=True):
+                        return
+                except GLib.Error:
+                    pass
 
         if obj_path == self.classic_path and "Connected" in changed:
             now_conn = bool(changed["Connected"])
@@ -1427,34 +1681,59 @@ class BluezTrayController:
                 self.state.battery = BatteryState()
                 self.state.anc = None
                 self.state.game_mode = None
+                if not self._waking_ble:
+                    self._cancel_timer("_attach_timer_id")
+                    self._cancel_timer("_retry_timer_id")
+                    self._cancel_timer("_ble_connect_timer_id")
+                    self._stop_discovery()
+                    if self.state.ble_connected or self.state.ble_busy or self._setting_up_gatt:
+                        self._teardown_ble(disconnect_ble=False)
                 self._emit_state()
-            elif not was_conn and not self.state.ble_connected and not self.state.ble_busy:
-                self._emit_state()
-                if self._attach_timer_id is not None:
-                    GLib.source_remove(self._attach_timer_id)
-                self._attach_timer_id = GLib.timeout_add(1500, self._delayed_attach)
             else:
-                self._emit_state()
+                pct = self._read_classic_hfp_battery()
+                if pct is not None:
+                    self.state.hfp_battery = pct
+                if (
+                    not was_conn
+                    and not self.state.ble_connected
+                    and not self.state.ble_busy
+                    and not self._waking_ble
+                ):
+                    self._auto_retry_count = 0
+                    self._emit_state()
+                    self._cancel_timer("_attach_timer_id")
+                    self._attach_timer_id = GLib.timeout_add(1500, self._delayed_attach)
+                else:
+                    self._emit_state()
 
         if obj_path == self.ble_path:
-            if changed.get("ServicesResolved") is True and not self.state.ble_connected:
+            if changed.get("ServicesResolved") is True and not self.state.ble_connected and not self._setting_up_gatt:
                 self._setup_gatt()
-            elif changed.get("Connected") is False and (self.state.ble_connected or self.state.ble_busy):
-                self._teardown_ble(disconnect_ble=False)
-                self.state.ble_note = "BLE disconnected"
-                self._emit_state()
+            elif changed.get("Connected") is False:
+                if self._ble_connecting:
+                    return
+                if self.state.ble_connected or self.state.ble_busy or self._setting_up_gatt:
+                    self._teardown_ble(disconnect_ble=False)
+                    self.state.ble_note = "BLE disconnected"
+                    self._emit_state()
+                    if self.state.classic_connected and not self._waking_ble:
+                        self._maybe_schedule_retry()
 
     def _delayed_attach(self) -> bool:
         self._attach_timer_id = None
-        if self.state.classic_connected and not self.state.ble_connected and not self.state.ble_busy:
-            self.attach_ble()
+        if self.state.classic_connected and not self.state.ble_connected:
+            self._begin_ble_attach()
+        elif not self.state.classic_connected and self.state.ble_busy and not self._waking_ble:
+            self.state.ble_busy = False
+            self._emit_state()
         return False
 
 
 class QcyTrayApp:
     """Coordinates Session D-Bus tray exports and System D-Bus BlueZ controller."""
 
-    def __init__(self) -> None:
+    def __init__(self, replace: bool = False) -> None:
+        self.replace = replace
         self.loop = GLib.MainLoop()
         self.menu_exporter: MenuExporter | None = None
         self.sni_exporter: StatusNotifierExporter | None = None
@@ -1466,12 +1745,16 @@ class QcyTrayApp:
         GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGINT, self._on_signal)
         GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGTERM, self._on_signal)
 
+        flags = Gio.BusNameOwnerFlags.ALLOW_REPLACEMENT
+        if self.replace:
+            flags |= Gio.BusNameOwnerFlags.REPLACE
+
         self._own_id = Gio.bus_own_name(
             Gio.BusType.SESSION,
             APP_BUS_NAME,
-            Gio.BusNameOwnerFlags.NONE,
-            self._on_bus_acquired,
+            flags,
             None,
+            self._on_name_acquired,
             self._on_name_lost,
         )
         self.loop.run()
@@ -1482,7 +1765,9 @@ class QcyTrayApp:
         self.quit()
         return False
 
-    def _on_bus_acquired(self, conn: Gio.DBusConnection, name: str) -> None:
+    def _on_name_acquired(self, conn: Gio.DBusConnection, name: str) -> None:
+        if self.controller is not None:
+            return
         handlers = {
             "set_anc": self._handle_set_anc,
             "toggle_game": self._handle_toggle_game,
@@ -1552,10 +1837,13 @@ class QcyTrayApp:
             self._own_id = 0
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(prog="qcy_tray.py", description="QCY Melobuds ANC system tray")
+    parser.add_argument("--replace", action="store_true", help="Replace an already-running tray instance")
+    args = parser.parse_args(argv)
     # Ensure relative imports work even when invoked from autostart or another cwd
     os.chdir(os.path.dirname(os.path.abspath(__file__)))
-    return QcyTrayApp().run()
+    return QcyTrayApp(replace=args.replace).run()
 
 
 if __name__ == "__main__":
