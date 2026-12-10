@@ -6,8 +6,8 @@ import unittest
 
 from gi.repository import GLib
 
-from qcy_proto import AncState, BatteryState
-from qcy_tray import (
+from melobuds.proto import AncState, BatteryState
+from melobuds.tray import (
     BATTERY_IFACE,
     DBUSMENU_IFACE,
     ID_BATTERY,
@@ -383,7 +383,7 @@ class TestQcyTray(unittest.TestCase):
 
     def test_qcy_tray_does_not_import_dbus_python(self) -> None:
         proc = subprocess.run(
-            [sys.executable, "-c", "import qcy_tray, sys; assert 'dbus' not in sys.modules"],
+            [sys.executable, "-c", "import melobuds.tray, sys; assert 'dbus' not in sys.modules"],
             cwd="/home/zetta/bluetooth-app",
             check=False,
             capture_output=True,

@@ -5,10 +5,14 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 from dataclasses import asdict
 
-from qcy_ble import (
+if not __package__:
+    sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+from melobuds.ble import (
     QcyBleError,
     apply_anc,
     apply_game_mode,
@@ -16,7 +20,7 @@ from qcy_ble import (
     find_classic_device,
     scan_adverts,
 )
-from qcy_proto import HT05_VENDOR_IDS
+from melobuds.proto import HT05_VENDOR_IDS
 
 
 def _fmt_bat(pct: int | None, chg: bool) -> str:
@@ -167,7 +171,7 @@ def cmd_game(args: argparse.Namespace) -> int:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(prog="qcy_ctl.py", description="QCY Melobuds ANC (HT05) CLI")
+    p = argparse.ArgumentParser(prog="melobuds.cli", description="QCY Melobuds ANC (HT05) CLI")
     sub = p.add_subparsers(dest="command", required=True)
 
     p_scan = sub.add_parser("scan", help="Scan for QCY BLE advertisements")

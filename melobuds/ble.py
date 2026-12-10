@@ -8,7 +8,7 @@ import dbus
 from dbus.mainloop.glib import DBusGMainLoop
 from gi.repository import GLib
 
-from qcy_proto import (
+from melobuds.proto import (
     CHAR_BATTERY,
     CHAR_CMD,
     CHAR_NOTIFY,

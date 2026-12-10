@@ -2,7 +2,7 @@
 
 import unittest
 
-from qcy_proto import (
+from melobuds.proto import (
     CMD_ANC_LEGACY,
     CMD_BATTERY,
     CMD_GAME_MODE,

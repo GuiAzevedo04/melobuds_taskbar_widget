@@ -13,7 +13,10 @@ from typing import Any, Callable
 
 from gi.repository import Gio, GLib
 
-from qcy_proto import (
+if not __package__:
+    sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+from melobuds.proto import (
     CHAR_BATTERY,
     CHAR_CMD,
     CHAR_NOTIFY,
@@ -1888,11 +1891,10 @@ class QcyTrayApp:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(prog="qcy_tray.py", description="QCY Melobuds ANC system tray")
+    parser = argparse.ArgumentParser(prog="melobuds.tray", description="QCY Melobuds ANC system tray")
     parser.add_argument("--replace", action="store_true", help="Replace an already-running tray instance")
     args = parser.parse_args(argv)
-    # Ensure relative imports work even when invoked from autostart or another cwd
-    os.chdir(os.path.dirname(os.path.abspath(__file__)))
+    os.chdir(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
     return QcyTrayApp(replace=args.replace).run()
 
 
