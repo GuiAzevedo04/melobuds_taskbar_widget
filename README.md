@@ -2,6 +2,12 @@
 
 Lightweight, zero-dependency Linux system tray widget and CLI to monitor battery levels and control ANC / Game Mode on **QCY Melobuds ANC (HT05)** earbuds directly over BlueZ D-Bus.
 
+## Preview
+
+![Taskbar indicator](assets/tray-indicator.png)
+
+![Tray menu](assets/tray-menu.png)
+
 ## Requirements
 
 - Linux with BlueZ + AppIndicator/StatusNotifier tray host (tested on Ubuntu 24.04.5 LTS, GNOME Shell 46 + `ubuntu-appindicators`, BlueZ 5.72)
@@ -18,6 +24,9 @@ melobuds/
 tests/
   test_proto.py
   test_tray.py
+assets/
+  tray-indicator.png
+  tray-menu.png
 ```
 
 ## Tray Widget
